@@ -248,7 +248,8 @@ fn explicit_port(raw: &str) -> Option<u16> {
 /// absence of a compose file is never an error.
 ///
 /// A file that does name an address but cannot be read for one is a different
-/// case, and it fails the call. Reporting no address there would send the
+/// case, and it fails the call when the file is the source (no `--engine`, no
+/// `III_URL`). Reporting no address there would send the
 /// invocation to `localhost:49134` while the operator believed it went where
 /// the file says, which is the bug this resolution order exists to close.
 /// Only `engine.url` is parsed, so an unsupported worker name or an
@@ -326,18 +327,50 @@ fn resolve_endpoint(
     ))
 }
 
+/// The engine a CLI command talks to, read from the flags, `III_URL` and the
+/// working directory's compose file as [`resolve_endpoint`] orders them.
+/// `iii observe` resolves its engine here too, so both commands reach the same
+/// one.
+pub(crate) fn endpoint(
+    address: Option<&str>,
+    port: Option<u16>,
+    engine_flag: Option<&str>,
+) -> anyhow::Result<(String, u16)> {
+    let engine_url = std::env::var("III_URL").ok();
+    endpoint_from(
+        address,
+        port,
+        engine_flag,
+        engine_url.as_deref(),
+        compose_file_engine_url,
+    )
+}
+
+/// [`endpoint`] with `III_URL` and the compose file as arguments. The file is
+/// read only when it is the source: a broken one must not fail a command that
+/// `--engine` or `III_URL` already points at an engine.
+fn endpoint_from(
+    address: Option<&str>,
+    port: Option<u16>,
+    engine_flag: Option<&str>,
+    engine_url: Option<&str>,
+    compose_url: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<(String, u16)> {
+    let named = engine_flag.is_some() || engine_url.is_some_and(|url| !url.trim().is_empty());
+    let compose_url = if named { None } else { compose_url()? };
+    resolve_endpoint(
+        address,
+        port,
+        engine_flag,
+        engine_url,
+        compose_url.as_deref(),
+    )
+}
+
 impl CallArgs {
     /// The engine this invocation talks to.
     fn endpoint(&self) -> anyhow::Result<(String, u16)> {
-        let engine_url = std::env::var("III_URL").ok();
-        let compose_url = compose_file_engine_url()?;
-        resolve_endpoint(
-            self.address.as_deref(),
-            self.port,
-            self.engine.as_deref(),
-            engine_url.as_deref(),
-            compose_url.as_deref(),
-        )
+        endpoint(self.address.as_deref(), self.port, self.engine.as_deref())
     }
 
     /// Warns once when the call used the superseded flags.
@@ -357,14 +390,14 @@ impl CallArgs {
 }
 
 /// Whether repeated `worker=` tokens become one `workers` list. `compose::add`,
-/// `compose::update` and `compose::remove` take that list in their JSON contract,
-/// while the shell form repeats the readable singular key: `worker=database
-/// worker=web`. The adaptation stays scoped to them so repeated keys for every
-/// other function keep their established last-value-wins behaviour.
+/// `compose::update`, `compose::remove` and `compose::update-check` take that list
+/// in their JSON contract, while the shell form repeats the readable singular key:
+/// `worker=database worker=web`. The adaptation stays scoped to them so repeated
+/// keys for every other function keep their established last-value-wins behaviour.
 fn collects_workers(function_path: &str) -> bool {
     matches!(
         function_path,
-        "compose::add" | "compose::update" | "compose::remove"
+        "compose::add" | "compose::update" | "compose::remove" | "compose::update-check"
     )
 }
 
@@ -685,6 +718,34 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_compose_file_is_not_read_when_another_source_names_the_engine() {
+        let broken = || {
+            Err(anyhow::anyhow!(
+                "worker-compose.yaml engine.url is unusable"
+            ))
+        };
+        assert_eq!(
+            endpoint_from(None, None, Some("ws://flag.test:4300"), None, broken).unwrap(),
+            ("flag.test".to_string(), 4300)
+        );
+        assert_eq!(
+            endpoint_from(None, None, None, Some("ws://env.test:4400"), broken).unwrap(),
+            ("env.test".to_string(), 4400)
+        );
+        // The file is the source here, so its error stands; a blank `III_URL`
+        // is unset.
+        for engine_url in [None, Some("  ")] {
+            let err = endpoint_from(None, None, None, engine_url, broken)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("worker-compose.yaml engine.url"),
+                "{engine_url:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn a_wss_compose_url_is_refused() {
         let err = resolve_endpoint(None, None, None, None, Some("wss://engine.test:443"))
             .unwrap_err()
@@ -814,8 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn repeated_workers_are_collected_for_the_compose_worker_mutations_only() {
-        for function in ["compose::add", "compose::update", "compose::remove"] {
+    fn repeated_workers_are_collected_only_for_compose_worker_lists() {
+        for function in [
+            "compose::add",
+            "compose::update",
+            "compose::remove",
+            "compose::update-check",
+        ] {
             assert!(collects_workers(function), "{function}");
         }
         for function in ["compose::restart", "compose::build", "my::fn"] {

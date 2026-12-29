@@ -59,11 +59,9 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 /// down directly (wedged reader guard).
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The registrations a connection on a `worker_name_conflict: wait` listener
-/// may queue before its namespace resolves. Waiting for a worker name keeps it
-/// unresolved for as long as the name's holder lives, past the grace period
-/// that bounds the queue elsewhere; past this limit the queue goes and the
-/// connection is closed. One message of the largest size the engine accepts.
+/// Maximum queued registration bytes for a connection whose admission is not
+/// bounded by the legacy grace timer (explicit namespace, name wait, or a
+/// session that may not use `default`).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
 /// Function provided by the standalone `queue` worker in each project
@@ -88,6 +86,11 @@ const NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS: &[&str] = &[
 /// them in `default`; other namespaces stay open.
 const ENGINE_RESERVED_PREFIXES: &[&str] = &[iii_sandbox_contract::PUBLIC_PREFIX];
 
+/// The `owner_worker_id` of a refusal of an id a worker listener calls itself
+/// (see [`Engine::add_listener`]): as with the reserved prefixes, no worker
+/// owns it.
+const RESERVED_FOR_LISTENER: &str = "engine (called by a worker listener)";
+
 /// Returns whether a function is an official namespace-scoped queue provider.
 fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
     NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS.contains(&function_id)
@@ -97,13 +100,10 @@ fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
 /// to arrive before the engine gives up and files them under
 /// [`DEFAULT_NAMESPACE`].
 ///
-/// A connection's namespace does not arrive as a protocol message: it rides on
-/// the `engine::workers::register` engine call. SDKs that predate the reorder
-/// flush their `RegisterFunction` queue *before* that call, so registrations
-/// routinely arrive while the namespace is still unknown. Every real SDK does
-/// send `engine::workers::register` eventually, so the buffer drains in
-/// microseconds; this grace only bounds a hand-rolled client that never sends
-/// it at all.
+/// Only legacy sockets without a namespace in their upgrade use this fallback.
+/// A declared socket waits for its authorized `engine::workers::register`,
+/// including while `Reattach` waits for the previous socket to be cleaned up,
+/// and so does one whose auth function does not allow it the default namespace.
 pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 
 /// Per-connection namespace resolution state.
@@ -118,8 +118,7 @@ pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 /// once the queue is empty.
 enum NamespaceState {
     /// Namespace unknown; registration messages queue in arrival order. The
-    /// count is their encoded bytes, kept only on a `worker_name_conflict:
-    /// wait` listener (see [`MAX_WAITING_REGISTRATION_BYTES`]).
+    /// count is their encoded bytes when subject to [`MAX_WAITING_REGISTRATION_BYTES`].
     Pending(VecDeque<Message>, usize),
     /// Namespace known, queue not yet empty.
     Draining(String, VecDeque<Message>),
@@ -172,6 +171,16 @@ fn waits_for_its_name(worker: &WorkerConnection) -> bool {
     worker.session.as_ref().is_some_and(|session| {
         session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Wait
     })
+}
+
+/// Whether `worker`'s auth function scoped it to namespaces without `default`:
+/// it may register nothing there, so its registrations have no namespace to
+/// fall back to and wait for its `engine::workers::register`.
+fn may_not_use_default(worker: &WorkerConnection) -> bool {
+    worker
+        .session
+        .as_ref()
+        .is_some_and(|session| !session.may_declare(DEFAULT_NAMESPACE))
 }
 
 /// The 0.25 message types this engine does not decode, with what replaces
@@ -468,6 +477,9 @@ pub struct Engine {
     /// (`iii-observability`, `iii-stream`).
     pub configuration_listeners:
         Arc<crate::workers::configuration::listeners::ConfigurationListeners>,
+    /// The configuration of every worker listener, for as long as the listener
+    /// or a session it admitted lives. See [`Engine::add_listener`].
+    listeners: Arc<std::sync::RwLock<Vec<std::sync::Weak<WorkerManagerConfig>>>>,
     /// Records the current owning WS worker for each registered function,
     /// keyed by `(namespace, function_id)` to match `FunctionsRegistry`.
     /// Populated when a worker sends `Message::RegisterFunction`; used by
@@ -490,6 +502,12 @@ pub struct Engine {
     /// other. The `kind` records how the current owner registered so a release
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
+    /// Striped by (namespace, id): one regular owner publishes its handler and
+    /// options before a restarting successor can claim the same function.
+    /// Independent of `function_owners`, which publication callbacks read.
+    publication_gates: Arc<[tokio::sync::Mutex<()>; 64]>,
+    #[cfg(test)]
+    pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
     /// keyed by `(namespace, worker_name)`. Populated when a worker sends
     /// `engine::workers::register` (see `claim_worker_name`) and CAS-released by
@@ -571,7 +589,11 @@ impl Engine {
             channel_manager: Arc::new(ChannelManager::new()),
             observers,
             configuration_listeners: Arc::new(Default::default()),
+            listeners: Arc::default(),
             function_owners,
+            publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+            #[cfg(test)]
+            pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
             namespace_states: Arc::new(DashMap::new()),
@@ -642,6 +664,48 @@ impl Engine {
                 owner_worker_id: String::new(),
             },
         );
+    }
+
+    /// Reserves the ids the worker listener of `config` calls (see
+    /// [`WorkerManagerConfig::calls`]) for as long as `config` lives: no client
+    /// may register them from now on. One that holds such an id already keeps it.
+    pub(crate) fn add_listener(&self, config: &Arc<WorkerManagerConfig>) {
+        let mut listeners = self.listeners.write().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(Arc::downgrade(config));
+    }
+
+    /// The configuration of every worker listener. Their ids stay reserved
+    /// while the caller holds it.
+    pub(crate) fn listeners(&self) -> Vec<Arc<WorkerManagerConfig>> {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
+    /// Whether a worker listener itself calls `function_id` in `namespace`.
+    pub(crate) fn a_listener_calls(&self, namespace: &str, function_id: &str) -> bool {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|listener| listener.calls(namespace, function_id))
+    }
+
+    /// Whether `worker_id` came through a listener with an `rbac` section, or
+    /// is not connected any more: nothing vouches for it then.
+    fn is_client(&self, worker_id: &Uuid) -> bool {
+        self.worker_registry
+            .workers
+            .get(worker_id)
+            .is_none_or(|worker| {
+                worker
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.config.rbac.is_some())
+            })
     }
 
     pub fn remove_runtime_worker(&self, worker_id: &str) {
@@ -720,7 +784,8 @@ impl Engine {
     /// in-process. Only WS/HTTP worker registrations populate `function_owners`,
     /// so an absent entry is the "engine-owned, not worker-owned" signal that
     /// lets trusted engine builtins bypass the operator's middleware while a
-    /// worker-registered `engine::foo` does not.
+    /// worker-registered `engine::foo` does not. An observer's target follows
+    /// the same rule (`ObserverRegistry::middleware_key`).
     fn is_engine_owned_builtin(&self, namespace: &str, function_id: &str) -> bool {
         function_id.starts_with("engine::")
             && !self
@@ -1222,6 +1287,9 @@ impl Engine {
         self.namespace_states
             .insert(worker.id, NamespaceState::Pending(VecDeque::new(), 0));
 
+        if worker.handshake_namespace.is_some() {
+            return;
+        }
         let engine = self.clone();
         let worker = worker.clone();
         let grace = self.registration_namespace_grace();
@@ -1230,6 +1298,10 @@ impl Engine {
         let still_armed = armed.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(grace).await;
+            if may_not_use_default(&worker) {
+                engine.warn_held_registrations(&worker);
+                return;
+            }
             // The transition happens here, with no await before it, and only
             // while armed: a cancel either lands first (nothing drains) or
             // finds the state `Draining`. The drain then runs detached, so the
@@ -1256,6 +1328,22 @@ impl Engine {
         });
         self.namespace_grace_tasks
             .insert(worker_id, (handle, armed));
+    }
+
+    /// Warns when the grace period ended and `worker`, which may not use
+    /// `default`, still has registrations waiting for its namespace.
+    fn warn_held_registrations(&self, worker: &WorkerConnection) {
+        if let Some(NamespaceState::Pending(queue, _)) =
+            self.namespace_states.get(&worker.id).as_deref()
+            && !queue.is_empty()
+        {
+            tracing::warn!(
+                worker_id = %worker.id,
+                held = queue.len(),
+                "Holding this connection's registrations until it declares a namespace on \
+                 `engine::workers::register`: its auth function does not allow it `default`"
+            );
+        }
     }
 
     /// Cancel the namespace-grace timer task for `worker_id`, if still armed.
@@ -1345,13 +1433,16 @@ impl Engine {
         };
         match &mut *state {
             NamespaceState::Pending(queue, bytes) => {
-                if waits_for_its_name(worker) {
+                if worker.handshake_namespace.is_some()
+                    || may_not_use_default(worker)
+                    || waits_for_its_name(worker)
+                {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
                     if *bytes > MAX_WAITING_REGISTRATION_BYTES {
                         tracing::warn!(
                             worker_id = %worker.id,
                             limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
-                            "Registrations queued before the worker name was granted passed the limit; closing the connection (worker_name_conflict: wait)"
+                            "Registrations queued before worker admission passed the limit; closing the connection"
                         );
                         // Frees the queue and swallows what follows. Ending the
                         // session runs its cleanup, which ends the wait.
@@ -1778,7 +1869,7 @@ impl Engine {
                                 function_id: function_id.clone(),
                                 result: None,
                                 error: Some(ErrorBody::new(
-                                    "FORBIDDEN",
+                                    crate::protocol::FORBIDDEN,
                                     format!(
                                         "function '{}' not allowed ({})",
                                         function_id, remediation
@@ -1820,7 +1911,7 @@ impl Engine {
                                         function_id: function_id.clone(),
                                         result: None,
                                         error: Some(ErrorBody::new(
-                                            "FORBIDDEN",
+                                            crate::protocol::FORBIDDEN,
                                             format!(
                                                 "namespace '{}' not allowed for this session \
                                                  (permitted: {})",
@@ -1894,13 +1985,8 @@ impl Engine {
                         // it that namespace, so a namespaced invoke reaches the
                         // matching middleware and can re-target the same namespace.
                         let ns = effective_namespace(namespace).to_string();
-                        let middleware_input = serde_json::json!({
-                            "function_id": function_id,
-                            "payload": data,
-                            "action": action,
-                            "context": session.context,
-                            "namespace": ns,
-                        });
+                        let middleware_input =
+                            session.middleware_input(&ns, function_id, data.clone(), action);
                         let engine = self.clone();
                         let w = worker.clone();
                         let middleware_id = middleware_id.clone();
@@ -2496,6 +2582,32 @@ impl Engine {
                     return Ok(());
                 }
 
+                // For regular handlers, cleanup reads this same set after setting
+                // its flag. Do not hold a write guard across legacy HTTP registration.
+                let function_ids_guard = if invocation.is_none() {
+                    Some(worker.function_ids.write().await)
+                } else {
+                    None
+                };
+                let publication_guard = if invocation.is_none() {
+                    use std::hash::{Hash, Hasher};
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    (&namespace, &reg_id).hash(&mut hash);
+                    Some(
+                        self.publication_gates
+                            [hash.finish() as usize % self.publication_gates.len()]
+                        .lock()
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                if worker
+                    .cleanup_claimed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
                 // Claim ownership BEFORE mutating any engine-global state. An
                 // old worker's `cleanup_worker` running on another task can
                 // see the pre-claim `function_owners` entry, match its own
@@ -2511,6 +2623,9 @@ impl Engine {
                     self.claim_function(&namespace, worker.id, &reg_id)
                 };
                 if let Err(conflict) = claim {
+                    // Release the write guard before awaiting the rejection send.
+                    drop(publication_guard);
+                    drop(function_ids_guard);
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
@@ -2526,6 +2641,13 @@ impl Engine {
                     )
                     .await;
                     return Ok(());
+                }
+
+                #[cfg(test)]
+                if let Some((id, resume)) = &self.pause_after_claim
+                    && *id == worker.id
+                {
+                    resume.notified().await;
                 }
 
                 self.service_registry
@@ -2606,7 +2728,9 @@ impl Engine {
                     Box::new(worker.clone()),
                 );
 
-                worker.include_function_id(&reg_id).await;
+                if let Some(mut ids) = function_ids_guard {
+                    ids.insert(reg_id.clone());
+                }
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
                 self.observers
@@ -2656,6 +2780,30 @@ impl Engine {
                 // that follow on this sequential read loop — they must land
                 // on a clean slate instead of racing the old connection's
                 // cleanup (the reconnect ownership kill loop).
+                // Without an upgrade declaration this can also be a call-only
+                // client. Leave ordinary calls alone, but never transfer a live
+                // connection to a session that cannot announce a worker.
+                if worker.handshake_namespace.is_none()
+                    && let Some(session) = &worker.session
+                    && let Some(rejected) = self.admission_rejection(session, None)
+                {
+                    if Uuid::parse_str(previous_worker_id)
+                        .ok()
+                        .and_then(|id| self.worker_registry.get_worker(&id))
+                        .is_none()
+                    {
+                        // No live worker to protect. Do not restore observers or leases.
+                        return Ok(());
+                    }
+                    self.cancel_namespace_grace_timer(&worker.id);
+                    self.abort_namespace_resolution(worker);
+                    self.send_msg(worker, rejected).await;
+                    let _ = worker
+                        .channel
+                        .send(Outbound::Raw(WsMessage::Close(None)))
+                        .await;
+                    return Ok(());
+                }
                 let Ok(prev) = Uuid::parse_str(previous_worker_id) else {
                     tracing::warn!(
                         worker_id = %worker.id,
@@ -2953,6 +3101,27 @@ impl Engine {
         })
     }
 
+    /// Admission uses the same permission as the subsequent worker announcement,
+    /// which invokes the engine builtin in `default`, not in the target namespace.
+    fn admission_rejection(&self, session: &Session, namespace: Option<&str>) -> Option<Message> {
+        let code = if namespace.is_some_and(|ns| {
+            !session.namespaces.is_empty() && !session.namespaces.contains_key(ns)
+        }) {
+            NAMESPACE_FORBIDDEN
+        } else if !self.is_function_allowed(session, None, "engine::workers::register") {
+            crate::protocol::FORBIDDEN
+        } else {
+            return None;
+        };
+        Some(Message::RegistrationRejected {
+            code: code.to_owned(),
+            namespace: namespace.unwrap_or(DEFAULT_NAMESPACE).to_owned(),
+            worker_name: None,
+            function_id: None,
+            owner_worker_id: String::new(),
+        })
+    }
+
     pub(crate) async fn handle_worker(
         &self,
         socket: WorkerSocket,
@@ -2972,7 +3141,31 @@ impl Engine {
         // its session, name and functions would live forever.
         let idle =
             (config.idle_timeout_ms > 0).then(|| Duration::from_millis(config.idle_timeout_ms));
+        let max_message_bytes = config.max_message_bytes;
 
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+        let mut declared = headers
+            .get_all(iii_sdk::protocol::WORKER_NAMESPACE_HEADER)
+            .iter()
+            .map(|value| std::borrow::Cow::Borrowed(value.as_bytes()))
+            .chain(
+                query
+                    .filter(|(key, _)| key == "iii_worker_namespace")
+                    .map(|(_, value)| std::borrow::Cow::Owned(value.into_owned().into_bytes())),
+            );
+        let handshake_namespace = declared
+            .next()
+            .map(|encoded| {
+                anyhow::ensure!(
+                    declared.next().is_none(),
+                    "duplicate worker namespace declaration"
+                );
+                let ns = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded)?)?;
+                anyhow::ensure!(!ns.trim().is_empty(), "empty worker namespace declaration");
+                Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
+            })
+            .transpose()?;
         let session =
             match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
                 .await
@@ -2991,8 +3184,20 @@ impl Engine {
                 }
             };
 
+        // A reattach can retire the previous socket. Check the new declaration
+        // before admitting any frames, using this socket's authenticated session.
+        if let Some(ns) = &handshake_namespace
+            && let Some(rejected) = self.admission_rejection(&session, Some(ns))
+        {
+            ws_tx
+                .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
+                .await?;
+            ws_tx.send(WsMessage::Close(None)).await?;
+            return Ok(());
+        }
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
+        worker.handshake_namespace = handshake_namespace;
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
         let writer_engine = self.clone();
@@ -3101,8 +3306,14 @@ impl Engine {
                     let frame = match frame {
                         Some(Ok(Inbound::Message(message))) => Some(Ok(message)),
                         Some(Ok(Inbound::Oversized(message))) => {
-                            self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
-                                .await;
+                            self.answer_oversized(
+                                &worker,
+                                peer,
+                                message,
+                                max_message_bytes,
+                                &mut oversized_warnings,
+                            )
+                            .await;
                             continue;
                         }
                         Some(Err(error)) => Some(Err(error)),
@@ -3236,7 +3447,7 @@ impl Engine {
         })
     }
 
-    /// Answers a message the worker sent over the inbound limit, which the
+    /// Answers a message the worker sent over its listener's `limit`, which the
     /// reader dropped without buffering it: the sender of an `invokefunction`
     /// gets a `payload_too_large` result, and the caller waiting on an
     /// `invocationresult` gets `payload_too_large` in place of the result, as
@@ -3247,9 +3458,9 @@ impl Engine {
         worker: &WorkerConnection,
         peer: SocketAddr,
         message: Oversized,
+        limit: usize,
         warnings: &mut OversizedWarnings,
     ) {
-        let limit = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
         let envelope = message.envelope();
         let function_id = envelope.function_id.clone().unwrap_or_default();
         let error = inbound_payload_too_large_error(message.size, limit);
@@ -3892,6 +4103,11 @@ impl Engine {
     /// stays. A worker's own registrations leave the registry before their
     /// entry does, under the entry's lock, so a key a worker released is
     /// never mistaken for one the engine hosts.
+    ///
+    /// A key a worker listener calls itself is refused to every client of a
+    /// listener with `rbac`, also while nobody holds it: whoever answers it
+    /// decides about the other clients. The id is the final one here, after
+    /// the registration hook and the prefix.
     fn claim_in(
         &self,
         namespace: &str,
@@ -3901,7 +4117,23 @@ impl Engine {
         kind_label: &str,
     ) -> Result<(), NamespaceConflict> {
         let key = (namespace.to_string(), function_id.to_string());
-        match self.function_owners.entry(key) {
+        let entry = self.function_owners.entry(key);
+        if self.a_listener_calls(namespace, function_id) && self.is_client(&worker_id) {
+            tracing::warn!(
+                namespace = %namespace,
+                function_id = %function_id,
+                rejected_worker_id = %worker_id,
+                "{kind_label} '{function_id}' in namespace '{namespace}' is called by a worker \
+                 listener itself; rejecting registration from worker {worker_id}. Host it on a \
+                 worker that connects through a listener without `rbac`."
+            );
+            return Err(NamespaceConflict {
+                namespace: namespace.to_string(),
+                name: function_id.to_string(),
+                owner_worker_id: RESERVED_FOR_LISTENER.to_string(),
+            });
+        }
+        match entry {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let (previous, _prev_kind) = *occupied.get();
                 if previous != worker_id
@@ -5620,7 +5852,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                "FORBIDDEN",
+                crate::protocol::FORBIDDEN,
                 "{source}: the engine's handler answers"
             );
         }
@@ -5715,7 +5947,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-            "FORBIDDEN",
+            crate::protocol::FORBIDDEN,
             "the engine's handler answers"
         );
     }
@@ -8941,6 +9173,132 @@ mod tests {
         assert!(engine.functions.get("orders", "orders::create").is_none());
     }
 
+    #[tokio::test]
+    async fn restart_during_publication_routes_to_the_successor_after_cleanup() {
+        use futures_util::poll;
+        ensure_default_meter();
+        let mut engine = Engine::new();
+        let (old_tx, _old_rx) = mpsc::channel(8);
+        let old = WorkerConnection::new(old_tx);
+        let (new_tx, mut new_rx) = mpsc::channel(8);
+        let new = WorkerConnection::new(new_tx);
+        let resume = Arc::new(tokio::sync::Notify::new());
+        engine.pause_after_claim = Some((old.id, resume.clone()));
+        let ns = "orders";
+        let id = "orders::status";
+        let registration = register_function_msg(id);
+        for worker in [&old, &new] {
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(worker);
+            engine.resolve_connection_namespace(worker, ns).await;
+        }
+
+        // Pause A after ownership was claimed but before its handler exists.
+        let mut first = std::pin::pin!(engine.router_msg(&old, &registration));
+        assert!(poll!(&mut first).is_pending());
+        assert_eq!(
+            engine
+                .function_owners
+                .get(&(ns.into(), id.into()))
+                .unwrap()
+                .0,
+            old.id
+        );
+        assert!(engine.functions.get(ns, id).is_none());
+        let mut cleanup = std::pin::pin!(engine.cleanup_worker(&old));
+        assert!(poll!(&mut cleanup).is_pending());
+        assert!(engine.is_connection_tearing_down(&old.id));
+        // B is a fresh process, not a reattach. It must not overtake A.
+        let mut successor = std::pin::pin!(engine.router_msg(&new, &registration));
+        assert!(poll!(&mut successor).is_pending());
+        resume.notify_one();
+        first.await.unwrap();
+        successor.await.unwrap();
+        cleanup.await;
+
+        // A correct owner-map entry alone does not prove the handler reaches B.
+        let serve = async {
+            let msg = new_rx.recv().await.unwrap().into_message().unwrap();
+            let Message::InvokeFunction {
+                invocation_id: Some(call),
+                function_id,
+                ..
+            } = msg
+            else {
+                panic!("expected the replacement to receive the call");
+            };
+            assert_eq!(function_id, id);
+            engine.router_msg(&new, &serde_json::from_value(json!({
+                "type":"invocationresult", "invocation_id":call, "function_id":id, "result":"replacement"
+            })).unwrap()).await.unwrap();
+        };
+        let call = engine.call_with_metadata_ns(ns, id, json!({}), None);
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(call, serve) })
+                .await
+                .unwrap();
+        assert_eq!(result.unwrap(), Some(json!("replacement")));
+    }
+
+    #[tokio::test]
+    async fn a_registration_resuming_after_cleanup_cannot_publish() {
+        use tokio::sync::Notify;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        engine.register_function_handler(
+            make_request("test::gate"),
+            super::Handler::new({
+                let entered = entered.clone();
+                let resume = resume.clone();
+                move |_| {
+                    let entered = entered.clone();
+                    let resume = resume.clone();
+                    async move {
+                        entered.notify_one();
+                        resume.notified().await;
+                        FunctionResult::Success(Some(json!({})))
+                    }
+                }
+            }),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let worker =
+            WorkerConnection::with_session(tx, session_with_hooks(Some("test::gate"), None));
+        engine.worker_registry.register_worker(worker.clone());
+        engine.begin_namespace_resolution(&worker);
+        let id = "service::late";
+        engine
+            .router_msg(&worker, &register_function_msg(id))
+            .await
+            .unwrap();
+        let drain = tokio::spawn({
+            let engine = engine.clone();
+            let worker = worker.clone();
+            async move {
+                engine
+                    .resolve_connection_namespace(&worker, DEFAULT_NAMESPACE)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.cleanup_worker(&worker))
+            .await
+            .unwrap();
+        resume.notify_one();
+        assert!(drain.await.unwrap());
+        assert!(engine.functions.get(DEFAULT_NAMESPACE, id).is_none());
+        assert!(
+            !engine
+                .function_owners
+                .contains_key(&(DEFAULT_NAMESPACE.into(), id.into()))
+        );
+        assert!(worker.get_function_ids().await.is_empty());
+    }
+
     /// A worker can disconnect while its drain is still running (it dropped
     /// right after sending `engine::workers::register`). `cleanup_worker`
     /// snapshots the function ids it will release up front, so a drain that
@@ -9270,7 +9628,7 @@ mod tests {
         match next_protocol_frame(&mut rx).await {
             Message::ObserveResult {
                 error: Some(error), ..
-            } => assert_eq!(error.code, "FORBIDDEN"),
+            } => assert_eq!(error.code, crate::protocol::FORBIDDEN),
             other => panic!("expected a FORBIDDEN observeresult, got {other:?}"),
         }
         assert!(engine.observers.get("o-denied").is_none());
@@ -10056,7 +10414,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-            "FORBIDDEN",
+            crate::protocol::FORBIDDEN,
             "the engine is not the host"
         );
 

@@ -44,6 +44,7 @@ test("every surface emits its entry page, generated artifacts and static assets"
     "llms.txt",
     "AGENTS.md",
     "robots.txt",
+    "supercharge.txt",
     "favicon.svg",
     "og-image.png",
     "posthog-consent.js",
@@ -64,7 +65,7 @@ test("finalize-dist gave the blog and roadmap their directory shape", () => {
   }
 })
 
-test("the KVS route map covers exactly the extensionless marketing pages", () => {
+test("the KVS route map covers exactly the extensionless marketing pages and text files", () => {
   const topLevel = readdirSync(DIST, { withFileTypes: true })
     .filter((d) => d.isFile())
     .map((d) => d.name)
@@ -73,11 +74,15 @@ test("the KVS route map covers exactly the extensionless marketing pages", () =>
     { Key: "/benchmarks", Value: "/benchmarks.html" },
     { Key: "/cloud-beta", Value: "/cloud-beta.html" },
     { Key: "/cloud-beta-confirm", Value: "/cloud-beta-confirm.html" },
+    // The docs home; pages under /docs/ keep Mintlify's extensionless URLs (docs/next/install.html serves /docs/next/install; the edge function adds the .html)
+    { Key: "/docs", Value: "/docs.html" },
+    { Key: "/download", Value: "/download.html" },
     { Key: "/manifesto", Value: "/manifesto.html" },
     { Key: "/privacy-policy", Value: "/privacy-policy.html" },
     { Key: "/subscribe-confirm", Value: "/subscribe-confirm.html" },
     { Key: "/subscribe-expired", Value: "/subscribe-expired.html" },
     { Key: "/subscribed", Value: "/subscribed.html" },
+    { Key: "/supercharge", Value: "/supercharge.txt" },
   ])
 })
 

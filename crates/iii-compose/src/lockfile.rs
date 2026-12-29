@@ -107,6 +107,11 @@ impl PreparedLock {
     pub fn write_if_changed(&self) -> Result<()> {
         validate(&self.path, &self.lock)?;
         self.check_platforms()?;
+        self.write_text()
+    }
+
+    /// Writes the lock when it changed, without the checks of [`Self::write_if_changed`].
+    fn write_text(&self) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
@@ -289,6 +294,41 @@ pub async fn prepare(
     Ok(prepared)
 }
 
+/// Writes the lock beside `compose`, taking each container of `published` as already resolved
+/// (a private package the registry resolved for a publish key, which compose's own resolve, a
+/// bearer-token client, cannot do) and resolving every other `package://` container as `up`
+/// does. `iii build --publish` uses it for `.iii/cloud/worker-compose.lock`. That lock is installed
+/// by iii cloud, not here, so a binary needs no build for this host.
+pub async fn lock_published(
+    compose: &mut ComposeFile,
+    published: BTreeMap<String, ResolvedPackage>,
+) -> Result<()> {
+    let prepared = prepare_metadata_with_selections(
+        compose,
+        false,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        |key, reference, range, platform| {
+            let package = published.get(&key).cloned();
+            async move {
+                match package {
+                    Some(package) => Ok(crate::registry::Selection {
+                        package,
+                        root_binding: None,
+                        derived_pin: false,
+                    }),
+                    None => {
+                        crate::registry::resolve_selection_on(&key, &reference, &range, platform)
+                            .await
+                    }
+                }
+            }
+        },
+    )
+    .await?;
+    prepared.write_text()
+}
+
 /// Uses only the exact resolution in an existing lock.
 ///
 /// This is the Compose equivalent of `npm ci`: it never resolves a selector
@@ -398,6 +438,18 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
         .collect())
 }
 
+/// The version each lock entry holds, whether or not it still matches its declaration.
+pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(load(&lock_path(compose_path))?
+        .map(|lock| {
+            lock.containers
+                .into_iter()
+                .map(|(key, entry)| (key, entry.resolved.version))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Returns package graph ownership recorded beside one compose file.
 pub(crate) fn graphs(compose_path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(load(&lock_path(compose_path))?
@@ -423,6 +475,7 @@ pub(crate) async fn prepare_metadata_with_versions(
 ) -> Result<PreparedLock> {
     prepare_metadata_with_selections(
         compose,
+        true,
         force,
         selected_versions,
         |key, reference, range, platform| async move {
@@ -438,22 +491,6 @@ pub(crate) async fn prepare_metadata_with_versions(
 /// Without it, adding the sandbox adapter to a project that has no lock yet
 /// resolved every container twice. Selected versions take precedence over the lock on disk,
 /// including selections outside `force` that an earlier phase of this operation made.
-pub(crate) async fn prepare_metadata_reusing(
-    compose: &mut ComposeFile,
-    force: &BTreeSet<String>,
-    selected_versions: &BTreeMap<String, String>,
-    earlier: &PreparedLock,
-) -> Result<PreparedLock> {
-    prepare_metadata_reusing_selections(
-        compose,
-        force,
-        selected_versions,
-        earlier,
-        &BTreeMap::new(),
-    )
-    .await
-}
-
 pub(crate) async fn prepare_metadata_reusing_selections(
     compose: &mut ComposeFile,
     force: &BTreeSet<String>,
@@ -466,6 +503,7 @@ pub(crate) async fn prepare_metadata_reusing_selections(
     force.extend(selected_versions.keys().cloned());
     prepare_metadata_with_selections(
         compose,
+        true,
         &force,
         selected_versions,
         |key, reference, range, platform| {
@@ -524,6 +562,7 @@ pub(crate) async fn prepare_metadata_with_plan(
     force.extend(versions.keys().cloned());
     prepare_metadata_with_selections(
         compose,
+        true,
         &force,
         versions,
         |key, reference, range, platform| {
@@ -596,6 +635,7 @@ where
 {
     prepare_metadata_with_selections(
         compose,
+        true,
         force,
         versions,
         |key, reference, range, platform| {
@@ -608,6 +648,7 @@ where
 
 async fn prepare_metadata_with_selections<F, Fut>(
     compose: &mut ComposeFile,
+    check_host: bool,
     force: &BTreeSet<String>,
     selected_versions: &BTreeMap<String, String>,
     resolve: F,
@@ -694,8 +735,11 @@ where
         graphs,
     };
     validate(&path, &lock)?;
-    for (key, entry) in &lock.containers {
-        crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
+    if check_host {
+        for (key, entry) in &lock.containers {
+            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+        }
     }
     attach_entries(&lock, compose);
     let changed = previous.as_ref() != Some(&lock);
@@ -1617,6 +1661,22 @@ mod tests {
     }
 
     #[test]
+    fn comment_lines_after_the_lock_are_not_fields() {
+        // `iii build --publish` records its source hashes this way: the readers refuse an
+        // unknown key, and none of them sees a comment.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.lock");
+        let yaml = serde_yaml::to_string(&lock()).unwrap();
+        std::fs::write(
+            &path,
+            format!("{yaml}# source-hash: state {}\n", "a".repeat(64)),
+        )
+        .unwrap();
+
+        assert_eq!(load(&path).unwrap().unwrap(), lock());
+    }
+
+    #[test]
     fn atomic_write_leaves_a_parseable_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.lock");
@@ -2072,10 +2132,15 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let reused =
-                prepare_metadata_reusing(&mut compose, &BTreeSet::new(), &versions, &earlier)
-                    .await
-                    .unwrap();
+            let reused = prepare_metadata_reusing_selections(
+                &mut compose,
+                &BTreeSet::new(),
+                &versions,
+                &earlier,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(reused.lock, earlier.lock);
             assert_eq!(reused.package_changes, earlier.package_changes);
             assert!(reused.changed());
@@ -2278,5 +2343,64 @@ mod tests {
 
         assert_eq!(error.code(), "PACKAGE_DOWNLOAD_FAILED");
         assert_eq!(std::fs::read_to_string(lock_path).unwrap(), previous);
+    }
+
+    /// A published private package is locked as the caller resolved it, with no registry call.
+    #[tokio::test]
+    async fn a_published_package_is_locked_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let mut compose = ComposeFile::parse(
+            "containers:\n  orders:\n    worker: package://@acme/orders\n    version: 1.4.1\n",
+            &path,
+        )
+        .unwrap();
+        let mut package = placed_package("bundle");
+        package.name = "@acme/orders".to_string();
+        package.version = "1.4.1".to_string();
+        lock_published(
+            &mut compose,
+            BTreeMap::from([("orders".to_string(), package.clone())]),
+        )
+        .await
+        .unwrap();
+        let locked = load(&lock_path(&path)).unwrap().unwrap();
+        let entry = &locked.containers["orders"];
+        assert_eq!(entry.worker, "package://@acme/orders");
+        assert_eq!(entry.requested, "1.4.1");
+        assert_eq!(entry.resolved, package);
+        // `up --frozen` and `iii cloud deploy` read it back as the declaration's own lock.
+        assert!(frozen_lock(&compose).is_ok());
+    }
+
+    /// The lock iii cloud deploys is not installed here: a binary with no build for this host
+    /// (only the cloud's) is locked all the same.
+    #[tokio::test]
+    async fn a_published_binary_needs_no_build_for_this_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let mut compose = ComposeFile::parse(
+            "containers:\n  calc:\n    worker: package://@acme/calc\n    version: 0.4.2\n",
+            &path,
+        )
+        .unwrap();
+        let mut package = placed_package("binary");
+        package.name = "@acme/calc".to_string();
+        package.version = "0.4.2".to_string();
+        package.artifacts = BTreeMap::from([(
+            "riscv64gc-unknown-linux-gnu".to_string(),
+            RegistryArtifact {
+                url: "https://example.com/calc".to_string(),
+                sha256: "d".repeat(64),
+            },
+        )]);
+        lock_published(
+            &mut compose,
+            BTreeMap::from([("calc".to_string(), package.clone())]),
+        )
+        .await
+        .unwrap();
+        let locked = load(&lock_path(&path)).unwrap().unwrap();
+        assert_eq!(locked.containers["calc"].resolved, package);
     }
 }

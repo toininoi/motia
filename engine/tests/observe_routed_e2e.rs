@@ -2067,14 +2067,15 @@ async fn the_per_function_cap() {
     assert_eq!(second["error"]["code"], "LIMIT_EXCEEDED");
 }
 
-/// What `observe` could not check because the function was not registered yet
-/// is checked when it registers: the observer goes `error` with the code.
+/// A missing source leaves observers pending without warnings. Registration
+/// activates valid observers and reports validation failures on the others.
 #[tokio::test]
 async fn a_function_registering_later_is_checked_then() {
     let t = spawn_engine(ObserversConfig::default()).await;
     let _sink = host(&t, "sink", true, &["sink::x"]).await;
     let mut watcher = connect(&t, "watcher", true).await;
     for (id, source) in [
+        ("late-valid", json!({ "function_id": "late::valid" })),
         (
             "late-args",
             json!({ "function_id": "late::plain", "args": { "x": 1 } }),
@@ -2087,13 +2088,12 @@ async fn a_function_registering_later_is_checked_then() {
     ] {
         let result = watcher.observe(observer(id, source, "sink::x")).await;
         assert_eq!(result["state"], "pending", "{id}: {result}");
-        assert!(
-            !result["warnings"].as_array().unwrap().is_empty(),
-            "not verified yet"
-        );
+        assert!(result.get("warnings").is_none(), "{id}: {result}");
     }
 
     let mut later = connect(&t, "later", true).await;
+    later.register_function("late::valid").await;
+    watcher.state_becomes("late-valid", "active").await;
     later.register_function("late::plain").await;
     later
         .register_function_with(json!({ "type": "registerfunction", "id": "late::private", "observe": { "allow": false } }))
@@ -2348,6 +2348,23 @@ async fn rbac_gates_the_source_and_the_target() {
         .call("engine::observers::dispose", json!({ "id": "allowed" }))
         .await;
     assert_eq!(other.result(call).await["error"]["code"], "FORBIDDEN");
+    // An array would carry a caller id of the sender's choosing where an
+    // object carries the engine's.
+    let watcher_id = t
+        .engine
+        .worker_registry
+        .list_workers()
+        .into_iter()
+        .find(|worker| worker.name.as_deref() == Some("watcher"))
+        .expect("the watcher is registered")
+        .id;
+    let call = other
+        .call("engine::observers::dispose", json!(["allowed", watcher_id]))
+        .await;
+    assert_eq!(
+        other.result(call).await["error"]["code"],
+        "deserialization_error"
+    );
     let call = watcher
         .call("engine::observers::dispose", json!({ "id": "allowed" }))
         .await;

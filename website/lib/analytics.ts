@@ -29,6 +29,7 @@ declare global {
       ) => void
     }
     iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
+    iiiClearPendingPostHog?: () => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
     iiiLoadPostHog?: () => void
@@ -45,26 +46,77 @@ export function readConsent(): Consent | null {
   }
 }
 
+// Page-local only: never persist actions while consent is undecided.
+const pending: Array<[string, AnalyticsParams | undefined]> = []
+
+function discardPending() {
+  pending.length = 0
+  window.iiiClearPendingPostHog?.()
+}
+
 export function writeConsent(value: Consent) {
+  // A different tab may have declined before its storage event reaches this page.
+  if (readConsent() === 'rejected') discardPending()
   try {
     localStorage.setItem(CONSENT_KEY, value)
   } catch {
-    // storage unavailable: consent applies for this page view only
+    discardPending()
+    return
   }
-  if (value === 'accepted') {
-    window.iiiLoadGTM?.()
-    window.iiiLoadCommonRoomSignals?.()
-    window.iiiLoadPostHog?.()
+  if (value === 'accepted') activateAnalytics()
+  else discardPending()
+}
+
+export function watchConsent(onChange: (value: Consent | null) => void) {
+  function sync(event?: StorageEvent) {
+    if (event && event.key !== CONSENT_KEY && event.key !== null) return
+    // Honor a decline even if another tab has already changed the preference again.
+    if (event && event.newValue !== 'accepted') discardPending()
+    const value = readConsent()
+    if (value === 'accepted') activateAnalytics()
+    else if (value === 'rejected') discardPending()
+    onChange(value)
   }
+  window.addEventListener('storage', sync)
+  sync()
+  return () => window.removeEventListener('storage', sync)
+}
+
+function activateAnalytics() {
+  window.iiiLoadGTM?.()
+  window.iiiLoadCommonRoomSignals?.()
+  window.iiiLoadPostHog?.()
+  for (const args of pending.splice(0)) window.iiiTrack?.(...args)
 }
 
 /**
- * Push a named event to GTM/GA4 and PostHog. Safe no-op without consent.
+ * Buffer shared action fields only; never retain PostHog-only details like email before consent.
  * Optional `posthogOnlyParams` are attached solely to `posthog.capture` and never sent to `dataLayer` or GA4.
  */
 export function track(event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) {
   if (typeof window === 'undefined') return
+  const consent = readConsent()
+  if (consent === null) {
+    if (pending.length >= 100) pending.shift()
+    pending.push([event, params ? { ...params } : undefined])
+    return
+  }
+  if (consent === 'rejected') {
+    discardPending()
+    return
+  }
+  if (pending.length) activateAnalytics()
   window.iiiTrack?.(event, params, posthogOnlyParams)
+}
+
+/**
+ * The one event for every download of iii, wherever it happens: an app button (Mac, iPhone, Android), a footer link,
+ * or copying the CLI install command. `platform` is `cli`, `mac`, `ios` or `android`; `location` says where.
+ */
+export const DOWNLOAD_CLICKED = 'download_clicked'
+
+export function trackDownloadClicked(platform: 'cli' | 'mac' | 'ios' | 'android', location: string) {
+  track(DOWNLOAD_CLICKED, { platform, location })
 }
 
 /** Shorthand for the site-wide `cta_click` event. */
@@ -72,10 +124,13 @@ export function trackCta(id: string, location: string, extra?: AnalyticsParams) 
   track('cta_click', { cta_id: id, cta_location: location, ...extra })
 }
 
-const INSTALL_COMMAND_RE =
+const INSTALL_URL_RE =
   /https?:\/\/(?:iii\.dev\/registry\/install\/iii|install\.iii\.dev\/iii)\/[^\s'"`|)]+\.(?:sh|ps1)/i
+const POWERSHELL_INSTALL_LINE_RE =
+  /(?:^|\n)\s*(?:(?:\$env:[A-Za-z0-9_]+\s*=\s*['"]?[^;\n]+['"]?\s*;\s*)?(?:irm|Invoke-RestMethod)\b[^\n]*\.ps1\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b)/i
+const CURL_SH_INSTALL_LINE_RE = /(?:^|\n)\s*(?:\$\s*)?curl\b[^\n]*\.sh\b[^\n]*\|\s*(?:[A-Z0-9_]+=\S+\s+)*(?:ba|z)?sh\b/i
 
-export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
+export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell' | 'unknown'
 
 /**
  * Classify copied text if it contains an iii installer command (single-line or multi-line recipe such as the
@@ -85,10 +140,12 @@ export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
  */
 export function detectInstallCommandType(text: string): InstallCommandType | null {
   const normalized = text.trim()
-  if (!normalized || !INSTALL_COMMAND_RE.test(normalized)) return null
-  if (/\.ps1\b/i.test(normalized) || /\b(?:irm|Invoke-RestMethod)\b/i.test(normalized)) return 'powershell'
-  if (/--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized)) return 'curl_ci'
-  return 'curl'
+  if (!normalized || !INSTALL_URL_RE.test(normalized)) return null
+  if (POWERSHELL_INSTALL_LINE_RE.test(normalized)) return 'powershell'
+  if (CURL_SH_INSTALL_LINE_RE.test(normalized)) {
+    return /--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized) ? 'curl_ci' : 'curl'
+  }
+  return 'unknown'
 }
 
 /** Track an install command copy from an explicit copy control or a text selection. */

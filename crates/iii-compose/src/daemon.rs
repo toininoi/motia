@@ -101,6 +101,9 @@ pub(crate) async fn finish_updated_workers(
 }
 
 const UP_TO_DATE: &str = "Everything already up to date.";
+/// What a staged update's moving rows read: prepared for the engine update,
+/// which writes, restarts and reports them.
+const PREPARED: &str = "Prepared";
 
 /// Reports requested workers that an update leaves unchanged, on the terminal
 /// and to operation subscribers, so every exit of an update ends each worker
@@ -114,24 +117,76 @@ async fn report_unchanged(path: &Path, operation_id: &str, workers: &[String], d
     }
 }
 
-struct UpdateOverlayGuard {
+/// Settles the terminal rows one update call opened, however it ends.
+///
+/// It owns rows only once [`UpdateOverlayGuard::begin`] opened them. Until
+/// then it settles nothing, so a call still waiting for the project's
+/// mutation lock cannot touch the rows of another call that runs under the
+/// same operation id.
+pub(crate) struct UpdateOverlayGuard {
     project: PathBuf,
     operation: String,
+    opened: bool,
+}
+
+/// Who prints the cause of a failed update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The update's own rows: on the row, or once beside them when shared.
+    Print,
+    /// The caller, on a line of its own; the rows only read as failed.
+    Elsewhere,
 }
 
 impl UpdateOverlayGuard {
-    fn new(project: &Path, operation: &str) -> Self {
+    pub(crate) fn new(project: &Path, operation: &str) -> Self {
         Self {
             project: project
                 .canonicalize()
                 .unwrap_or_else(|_| project.to_path_buf()),
             operation: operation.to_string(),
+            opened: false,
+        }
+    }
+
+    /// Opens this call's rows, one per worker; from here the guard settles them.
+    fn begin(&mut self, workers: &[String]) {
+        crate::report::update_begin(&self.project, &self.operation, workers);
+        self.opened = true;
+    }
+
+    /// Reports how the update ended, then drops the guard. A failure settles
+    /// every unfinished row as failed first, so none is ever shown cancelled
+    /// on its way to failed. Dropping without settling (the update's future
+    /// was dropped) still cancels them.
+    ///
+    /// A cancelled staging is no failure: the engine update ends cancelled,
+    /// so its rows are left for the drop to cancel too.
+    fn settle<T>(self, result: &Result<T>, cause: Cause) {
+        if !self.opened {
+            return;
+        }
+        if let Err(error) = result {
+            match cause {
+                Cause::Elsewhere if matches!(error, ComposeError::OperationCancelled { .. }) => {}
+                Cause::Print => crate::report::update_operation_failed(
+                    &self.project,
+                    &self.operation,
+                    &error.to_string(),
+                ),
+                Cause::Elsewhere => {
+                    crate::report::update_operation_failed_quietly(&self.project, &self.operation)
+                }
+            }
         }
     }
 }
 
 impl Drop for UpdateOverlayGuard {
     fn drop(&mut self) {
+        if !self.opened {
+            return;
+        }
         crate::report::update_finish(&self.project, &self.operation);
     }
 }
@@ -483,13 +538,138 @@ fn update_roots(
     Ok((roots, all_explicit_exact_unchanged))
 }
 
+/// Which containers an update asks the registry about, read from the file and its lock.
+struct UpdateSelection {
+    /// The containers named by the request (or selected by an update-all), before coalescing.
+    requested: Vec<String>,
+    /// One request per container.
+    asked: Vec<crate::edit::NewContainer>,
+    /// The keys of `asked`.
+    requested_names: Vec<String>,
+    /// The lock's graphs when no worker was named; empty otherwise, so an explicit exact
+    /// no-op needs no readable lock.
+    previous_graphs: BTreeMap<String, BTreeSet<String>>,
+    /// The generated sandbox adapter, which the sandbox step moves rather than a root.
+    generated_adapter: Option<String>,
+}
+
+/// Selects what `workers` asks an update to move: the named specs, or every declared package.
+fn select_update(
+    path: &Path,
+    text: &str,
+    compose: &crate::ComposeFile,
+    workers: &[String],
+) -> Result<UpdateSelection> {
+    // Explicit exact no-ops must not need a readable lock. Only an
+    // update-all needs graph ownership to select its roots up front.
+    let previous_graphs = if workers.is_empty() {
+        crate::lockfile::graphs(path)?
+    } else {
+        BTreeMap::new()
+    };
+    let generated = generated_dependencies(text, compose, &previous_graphs)?;
+    let asked = workers_to_update(compose, workers, &generated, &previous_graphs)?;
+    let requested = asked
+        .iter()
+        .map(|worker| worker.key.clone())
+        .collect::<Vec<_>>();
+    let asked = coalesce_containers(asked)?;
+    let requested_names = asked
+        .iter()
+        .map(|worker| worker.key.clone())
+        .collect::<Vec<_>>();
+    // `workers_to_update` leaves this to the sandbox step, which must still run.
+    let generated_adapter =
+        crate::sandbox::adapter_key(compose, crate::sandbox::adapter_name(compose))?
+            .filter(|key| generated.contains(key));
+    Ok(UpdateSelection {
+        requested,
+        asked,
+        requested_names,
+        previous_graphs,
+        generated_adapter,
+    })
+}
+
+/// Everything an update decided before it downloads, writes or restarts anything. The real
+/// update acquires and persists it; `compose::update-check` reports it.
+struct ResolvedUpdate {
+    /// The compose text the update would write.
+    edited: String,
+    /// The compose file as `edited` declares it, with its resolved packages attached.
+    current: crate::ComposeFile,
+    prepared: crate::lockfile::PreparedLock,
+    /// The containers the dependency plan declares.
+    planned: BTreeSet<String>,
+    /// Dependencies `compose::add` generated, which follow their graph.
+    generated: BTreeSet<String>,
+    /// Generated dependencies no updated graph includes any more; they stay as they are.
+    unreached: Vec<String>,
+    yaml_changed: bool,
+    package_changed: bool,
+    topology_changed: bool,
+    /// The containers whose package changes, with the version they move from and to.
+    changed_versions: BTreeMap<String, (Option<String>, String)>,
+}
+
 /// What an update writes: the edited compose text and the lock inputs.
 struct UpdateEdit {
     edited: String,
-    yaml_changed: bool,
     selected_versions: BTreeMap<String, String>,
     selections: BTreeMap<String, crate::registry::Selection>,
     resolved_graphs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// What the registry resolved for each planned container: its release and the
+/// dependencies that release brings. Read before the plan is merged into the
+/// compose file, where the origin of each edge is lost.
+fn resolved_edges(plan: &crate::dependencies::Plan) -> BTreeMap<String, crate::dag::ResolvedEdges> {
+    plan.containers
+        .iter()
+        .map(|container| {
+            // Every planned package container has a release; the key is only a
+            // fallback that names something rather than nothing.
+            let package = plan
+                .resolved_releases
+                .get(&container.key)
+                .cloned()
+                .unwrap_or_else(|| container.key.clone());
+            (
+                container.key.clone(),
+                crate::dag::ResolvedEdges {
+                    package,
+                    start_after: container.start_after.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// A cycle an update creates names the compose file or the package each of
+/// its edges came from.
+fn explain_update_cycle(
+    error: ComposeError,
+    declared: &crate::ComposeFile,
+    path: &Path,
+    resolved: &BTreeMap<String, crate::dag::ResolvedEdges>,
+) -> ComposeError {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    // The name lands in terminal output: a control character in it must not
+    // move the cursor or recolour what follows.
+    let file: String = file
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    crate::dag::explain_cycle(error, declared, &file, resolved)
 }
 
 /// Applies an update plan to the compose text without touching the disk.
@@ -515,13 +695,11 @@ fn apply_update_plan(
         .collect::<BTreeMap<_, _>>();
     let stale = stale_graph_members(previous_graphs, &resolved_graphs);
     let mut edited = text.to_string();
-    let mut yaml_changed = false;
     for worker in &plan.containers {
         match crate::edit::upsert_container(&edited, worker)? {
             crate::edit::Outcome::Unchanged => {}
             crate::edit::Outcome::Replaced { text, .. } | crate::edit::Outcome::Added(text) => {
                 edited = text;
-                yaml_changed = true;
             }
         }
     }
@@ -568,11 +746,9 @@ fn apply_update_plan(
     if !removable.is_empty() {
         let keys: Vec<&str> = removable.iter().map(String::as_str).collect();
         edited = crate::edit::remove_containers(&edited, &keys)?;
-        yaml_changed = true;
     }
     Ok(UpdateEdit {
         edited,
-        yaml_changed,
         selected_versions: plan.selected_versions,
         selections: plan.selections,
         resolved_graphs,
@@ -604,7 +780,7 @@ pub struct Daemon {
     /// Serialises read-edit-write-restart operations for each compose file.
     /// Different projects can still change in parallel, while two edits to one
     /// file cannot overwrite each other after reading the same source text.
-    mutations: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
+    mutations: Mutex<BTreeMap<PathBuf, Arc<MutationLock>>>,
     /// Long-running mutations publish progress independently of their caller.
     pub operations: crate::operation::OperationManager,
     /// Set by `compose::stop`. The serve loop reads it and leaves through the
@@ -616,6 +792,39 @@ pub struct Daemon {
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The `compose::build` operations of each project, which `down` cancels and waits for.
     builds: Mutex<BTreeMap<PathBuf, Arc<BuildGate>>>,
+    /// Set while an engine update runs, here or resumed after its restart: add, update, remove
+    /// and build are refused rather than queued, since the restart would cancel them.
+    /// A preview also needs to detect an update that ended while it was resolving.
+    engine_update_running: tokio::sync::watch::Sender<bool>,
+    /// The running engine update's operation, once it has one, for the refusals to name.
+    engine_update_operation: std::sync::Mutex<Option<String>>,
+    /// The latest stable iii release `compose::engine-check` looked up, for its next callers.
+    latest_releases: crate::engine_update::LatestReleases,
+}
+
+/// One compose file's mutation lock, and what holds it: the compose function and its operation
+/// id, which a `MUTATION_IN_PROGRESS` refusal names.
+#[derive(Default)]
+struct MutationLock {
+    lock: Arc<Mutex<()>>,
+    holder: std::sync::Mutex<Option<(&'static str, String)>>,
+}
+
+/// A held mutation lock. It forgets its holder before it lets go, so a holder named is one
+/// that holds the lock.
+pub(crate) struct MutationGuard {
+    entry: Arc<MutationLock>,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        *self
+            .entry
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 /// Admission and cancellation for builds, including callers queued for mutation.
@@ -879,6 +1088,9 @@ impl Daemon {
             shutdown,
             supervisor: Mutex::new(None),
             builds: Mutex::new(BTreeMap::new()),
+            engine_update_running: tokio::sync::watch::channel(false).0,
+            engine_update_operation: std::sync::Mutex::new(None),
+            latest_releases: Default::default(),
         });
 
         *daemon.supervisor.try_lock().expect("new supervisor slot") =
@@ -893,6 +1105,24 @@ impl Daemon {
                 operation.cancellation(),
             )),
             None => signal,
+        }
+    }
+
+    /// [`Self::prepare`] for the operation `operation_id` names, or for work no operation owns,
+    /// which only the daemon stopping cancels.
+    async fn prepare_for<T>(
+        &self,
+        operation_id: Option<&str>,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        match operation_id {
+            Some(operation_id) => self.prepare(operation_id, work).await,
+            // A cancellation of work nobody follows names no operation.
+            None => self.shutdown.signal().run(work).await.ok_or_else(|| {
+                ComposeError::OperationCancelled {
+                    operation_id: String::new(),
+                }
+            }),
         }
     }
 
@@ -1222,11 +1452,18 @@ impl Daemon {
         let shutdown = shutdown.or(self.cancellation(&operation_id));
         let file = self.resolve_file(file).await?;
         let file = file.as_path();
-        let Some(_mutation) = shutdown.run(self.lock_mutation(file)).await else {
+        let Some(_mutation) = shutdown
+            .run(self.lock_mutation(file, "compose::up", &operation_id))
+            .await
+        else {
             return Ok(None);
         };
         // Drop only preparation; lifecycle startup must roll back owned children.
-        let project = self.prepare_start_project(file, frozen, &shutdown).await;
+        let project = crate::operation::reporting_downloads(
+            crate::operation::active(&operation_id),
+            self.prepare_start_project(file, frozen, &shutdown),
+        )
+        .await;
         if shutdown.requested() {
             return Ok(None);
         }
@@ -1370,7 +1607,10 @@ impl Daemon {
                 }
             }
             let mutation = self
-                .prepare(&operation_id, self.lock_mutation(path))
+                .prepare(
+                    &operation_id,
+                    self.lock_mutation(path, "compose::add", &operation_id),
+                )
                 .await?;
             if operation
                 .as_ref()
@@ -1491,8 +1731,14 @@ impl Daemon {
                 ),
             )
             .await??;
-        self.prepare(&operation_id, prepared.install(&package_cache))
-            .await??;
+        self.prepare(
+            &operation_id,
+            crate::operation::reporting_downloads(
+                operation.clone(),
+                prepared.install(&package_cache),
+            ),
+        )
+        .await??;
         let yaml_changed =
             !added.is_empty() || !replaced.is_empty() || adapter.is_some() || migration.is_some();
         for (root, nodes) in resolved_graphs {
@@ -1518,6 +1764,17 @@ impl Daemon {
                 "add",
                 &operation_id,
                 Some(&container),
+                &requested,
+                version.clone(),
+            ))
+            .await?
+            {
+                return Ok(outcome);
+            }
+            if let Some(outcome) = Box::pin(self.start_requested_not_running(
+                path,
+                &operation_id,
+                &container,
                 &requested,
                 version.clone(),
             ))
@@ -1679,58 +1936,369 @@ impl Daemon {
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let result = crate::report::in_project_scope(
+        crate::report::in_project_scope(
             path,
-            self.update_scoped(Some(path), workers, operation_id.clone()),
+            self.update_scoped(Some(path), workers, operation_id, None, Cause::Print),
         )
-        .await;
-        if let Err(error) = &result {
-            crate::report::update_operation_failed(path, &operation_id, &error.to_string());
+        .await
+    }
+
+    /// What `compose::update` of `workers` would write, with their packages already in the cache,
+    /// without writing it or restarting anything: an engine update prepares the workers of the
+    /// engine it installs while this one still runs them, and writes this just before it
+    /// restarts. `None` when nothing would change. The caller holds `file`'s mutation lock.
+    pub(crate) async fn stage_update(
+        &self,
+        file: &Path,
+        workers: &[String],
+        operation_id: String,
+    ) -> Result<Option<StagedUpdate>> {
+        let mut staged = None;
+        // The engine update prints the cause on its own line.
+        Box::pin(crate::report::in_project_scope(
+            file,
+            self.update_scoped(
+                Some(file),
+                workers,
+                operation_id,
+                Some(&mut staged),
+                Cause::Elsewhere,
+            ),
+        ))
+        .await?;
+        Ok(staged)
+    }
+
+    /// What [`Self::update`] would do with the same file and workers, without doing it.
+    ///
+    /// It selects and resolves through the same steps ([`select_update`], [`update_roots`],
+    /// [`Self::resolve_update`]), then stops before anything is downloaded, written or
+    /// restarted, and answers what the update would move and why every other worker stays. It
+    /// prints nothing on the daemon's console: the resolution's lines would describe steps it
+    /// does not take. Like `compose::engine-check` it takes no mutation lock, so it never makes
+    /// a change wait: it reads the file and its lock as they are, and a check that runs while
+    /// another change writes them may answer from a mix of the two, or fail; asked again, it
+    /// answers for what was written. During an engine update, which is about to replace the
+    /// file and its lock, it is refused (`ENGINE_UPDATE_RUNNING`). A rebuild an earlier add or
+    /// update left unfinished is not part of the plan.
+    pub async fn update_check(
+        &self,
+        file: Option<&Path>,
+        workers: &[String],
+    ) -> Result<crate::update_plan::UpdatePlan> {
+        let updates = self.engine_update_running.subscribe();
+        self.refuse_during_engine_update()?;
+        let result = crate::report::quietly(self.update_check_scoped(file, workers)).await;
+        // The update may have both started and ended since the first check.
+        if updates.has_changed().unwrap_or(true) {
+            return Err(self.engine_update_running());
         }
         result
     }
 
-    async fn update_scoped(
+    async fn update_check_scoped(
         &self,
         file: Option<&Path>,
         workers: &[String],
-        operation_id: String,
-    ) -> Result<MutationOutcome> {
+    ) -> Result<crate::update_plan::UpdatePlan> {
+        use crate::update_plan::{Resolution, UpdatePlan};
+
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let _mutation = self
-            .prepare(&operation_id, self.lock_mutation(path))
-            .await?;
         let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
         let compose = crate::ComposeFile::parse(&text, path)?;
         self.engine_policy.validate_project(&compose)?;
-        // Explicit exact no-ops must not need a readable lock. Only an
-        // update-all needs graph ownership to select its roots up front.
-        let previous_graphs = if workers.is_empty() {
-            crate::lockfile::graphs(path)?
-        } else {
-            BTreeMap::new()
+        let selection = select_update(path, &text, &compose, workers)?;
+        let unchanged = |considered: &[String]| {
+            // The update resolves nothing here and needs no readable lock, so neither does this.
+            let locked = crate::lockfile::locked_versions(path).unwrap_or_default();
+            UpdatePlan::unchanged(&compose, &locked, considered.iter().cloned().collect())
         };
-        let generated = generated_dependencies(&text, &compose, &previous_graphs)?;
-        let asked = workers_to_update(&compose, workers, &generated, &previous_graphs)?;
-        let requested = asked
-            .iter()
-            .map(|worker| worker.key.clone())
-            .collect::<Vec<_>>();
-        let primary = requested.first().map(String::as_str);
-        let asked = coalesce_containers(asked)?;
+        if selection.requested_names.is_empty() && selection.generated_adapter.is_none() {
+            return Ok(unchanged(&[]));
+        }
+        let (roots, all_explicit_exact_unchanged) = update_roots(&compose, &selection.asked)?;
+        if all_explicit_exact_unchanged && !roots.is_empty() {
+            return Ok(unchanged(&selection.requested_names));
+        }
+        // What each container moves from: the version its lock entry holds, even one that no
+        // longer matches the declaration, so a selector edited by hand reads as what it is.
+        let locked = crate::lockfile::locked_versions(path)?;
+        let resolved = self
+            .resolve_update(
+                path,
+                &text,
+                &compose,
+                workers,
+                selection.previous_graphs,
+                selection.generated_adapter.as_ref(),
+                &roots,
+                // No operation runs: only the daemon stopping cancels a check.
+                None,
+            )
+            .await?;
+        let locked_after = resolved
+            .current
+            .containers
+            .keys()
+            .filter_map(|key| {
+                resolved
+                    .prepared
+                    .resolved_version(key)
+                    .map(|version| (key.clone(), version.to_string()))
+            })
+            .collect();
+        let mut considered = resolved.planned.clone();
+        considered.extend(selection.generated_adapter);
+        Ok(UpdatePlan::new(Resolution {
+            before: &compose,
+            after: &resolved.current,
+            locked_before: &locked,
+            locked_after,
+            // Every package that changes, also one the lock refreshes at the same version.
+            moved: resolved
+                .current
+                .containers
+                .keys()
+                .filter(|key| resolved.prepared.package_changed(key))
+                .cloned()
+                .collect(),
+            considered,
+            unreached: resolved.unreached.iter().cloned().collect(),
+            generated: &resolved.generated,
+            file_changed: resolved.yaml_changed,
+            lock_changed: resolved.prepared.changed(),
+            restart: resolved.package_changed || resolved.topology_changed,
+        }))
+    }
 
-        let requested_names = asked
+    /// Resolves an update as far as it goes without effects: the dependency plan, the edited
+    /// compose text, the lock's new metadata and the sandbox adapter step. It downloads and
+    /// writes nothing, so [`Self::update`] and [`Self::update_check`] share every decision. Its
+    /// steps print their own lines (alias warnings, a lock note, the sandbox migration, a
+    /// generated dependency left behind), which [`crate::report::quietly`] silences for the
+    /// check.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_update(
+        &self,
+        path: &Path,
+        text: &str,
+        compose: &crate::ComposeFile,
+        workers: &[String],
+        previous_graphs: BTreeMap<String, BTreeSet<String>>,
+        generated_adapter: Option<&String>,
+        roots: &[crate::edit::NewContainer],
+        operation_id: Option<&str>,
+    ) -> Result<ResolvedUpdate> {
+        let locked_before = crate::lockfile::concrete_versions(compose)?;
+        let previous_graphs = if workers.is_empty() {
+            previous_graphs
+        } else {
+            crate::lockfile::graphs(path)?
+        };
+        let generated = generated_dependencies(text, compose, &previous_graphs)?;
+        let mut declared = compose.clone();
+        crate::lockfile::attach(&mut declared)?;
+        let namespace = self.project_namespace(&declared);
+        // The generated adapter goes once this edit leaves no VM needing it.
+        let allow_remove = !crate::sandbox::needs(&declared, &namespace).is_empty();
+        let plan = self
+            .prepare_for(
+                operation_id,
+                crate::dependencies::plan(
+                    &declared,
+                    roots,
+                    &crate::dependencies::Policy::Update {
+                        generated: generated.clone(),
+                    },
+                ),
+            )
+            .await??;
+        let operation = operation_id.and_then(crate::operation::active);
+        for alias in &plan.aliases {
+            crate::registry::warn_alias(
+                &alias.container,
+                &alias.reference,
+                Some(&alias.canonical),
+                operation.as_deref(),
+            )
+            .await;
+        }
+        let planned = plan
+            .containers
             .iter()
-            .map(|worker| worker.key.clone())
-            .collect::<Vec<_>>();
-        // `workers_to_update` leaves this to the sandbox step, which must still run.
-        let generated_adapter =
-            crate::sandbox::adapter_key(&compose, crate::sandbox::adapter_name(&compose))?
-                .filter(|key| generated.contains(key));
+            .map(|container| container.key.clone())
+            .collect::<BTreeSet<_>>();
+        let resolved_edges = resolved_edges(&plan);
+        let UpdateEdit {
+            mut edited,
+            mut selected_versions,
+            selections,
+            resolved_graphs,
+        } = apply_update_plan(text, compose, &previous_graphs, roots, plan)?;
+        // A generated dependency no updated graph includes any more, but that
+        // something else still starts after, is left as it is. Say so rather
+        // than let it silently stop moving.
+        let mut unreached = Vec::new();
+        if workers.is_empty() {
+            for key in generated
+                .iter()
+                .filter(|key| !planned.contains(*key) && generated_adapter != Some(*key))
+            {
+                if crate::edit::is_generated_container(&edited, key)? {
+                    crate::report::daemon_line(
+                        &format!(
+                            "{key}: not updated, because no updated dependency graph includes it any more; \
+                             update it with compose::update worker={key}@latest or remove it"
+                        ),
+                        true,
+                    );
+                    unreached.push(key.clone());
+                }
+            }
+        }
+
+        let mut current = crate::ComposeFile::parse(&edited, path)
+            .map_err(|error| explain_update_cycle(error, compose, path, &resolved_edges))?;
+        let mut force = selected_versions.keys().cloned().collect();
+        let mut prepared = self
+            .prepare_for(
+                operation_id,
+                crate::lockfile::prepare_metadata_with_plan(
+                    &mut current,
+                    &force,
+                    &selected_versions,
+                    &selections,
+                ),
+            )
+            .await??;
+        let _ = self
+            .prepare_for(
+                operation_id,
+                crate::sandbox::migrate(path, &mut edited, &mut current, &mut prepared),
+            )
+            .await??;
+        let _ = self
+            .prepare_for(
+                operation_id,
+                crate::sandbox::apply_adapter_change(
+                    path,
+                    &mut edited,
+                    &mut current,
+                    &namespace,
+                    &mut prepared,
+                    &mut force,
+                    &mut selected_versions,
+                    true,
+                    allow_remove,
+                ),
+            )
+            .await??;
+        // Match persist_mutation. The adapter can undo an earlier selector edit.
+        let yaml_changed = edited != text;
+        let topology_changed = runtime_topology_changed(compose, &current);
+        for (root, nodes) in resolved_graphs {
+            // Updating a generated adapter asks for a version, not for the adapter: a graph root
+            // would keep it after the last VM.
+            if !(generated.contains(&root) && generated_adapter == Some(&root)) {
+                prepared.replace_graph(&root, nodes);
+            }
+        }
+        let package_changed = selected_versions
+            .keys()
+            .any(|container| prepared.package_changed(container));
+        let changed_versions = selected_versions
+            .keys()
+            .filter(|worker| prepared.package_changed(worker))
+            .filter_map(|worker| {
+                prepared.resolved_version(worker).map(|to| {
+                    (
+                        worker.clone(),
+                        (locked_before.get(worker).cloned(), to.to_string()),
+                    )
+                })
+            })
+            .collect();
+        Ok(ResolvedUpdate {
+            edited,
+            current,
+            prepared,
+            planned,
+            generated,
+            unreached,
+            yaml_changed,
+            package_changed,
+            topology_changed,
+            changed_versions,
+        })
+    }
+
+    /// Runs one update under the project's mutation lock (a staging, under the
+    /// lock its caller holds) and settles its terminal rows before that lock is
+    /// released: another update of the project can then neither replace them
+    /// before they are settled nor have its own rows settled by this one.
+    async fn update_scoped(
+        &self,
+        file: Option<&Path>,
+        workers: &[String],
+        operation_id: String,
+        stage: Option<&mut Option<StagedUpdate>>,
+        cause: Cause,
+    ) -> Result<MutationOutcome> {
+        let path = self.resolve_file(file).await?;
+        let path = path.as_path();
+        let _mutation = if stage.is_some() {
+            None
+        } else {
+            Some(
+                self.prepare(
+                    &operation_id,
+                    self.lock_mutation(path, "compose::update", &operation_id),
+                )
+                .await?,
+            )
+        };
+        // Declared after the lock, so even a dropped update cancels its rows
+        // before the lock is released.
+        let mut overlay = UpdateOverlayGuard::new(path, &operation_id);
+        // Type-erased: proving Send through the whole update's future from
+        // the engine update's spawn otherwise exceeds the recursion limit.
+        let locked: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<MutationOutcome>> + Send + '_>,
+        > = Box::pin(self.update_locked(path, workers, operation_id.clone(), stage, &mut overlay));
+        let result = locked.await;
+        overlay.settle(&result, cause);
+        result
+    }
+
+    /// The update itself, under the lock `update_scoped` holds; `overlay`
+    /// opens its rows.
+    async fn update_locked(
+        &self,
+        path: &Path,
+        workers: &[String],
+        operation_id: String,
+        stage: Option<&mut Option<StagedUpdate>>,
+        overlay: &mut UpdateOverlayGuard,
+    ) -> Result<MutationOutcome> {
+        let staging = stage.is_some();
+        let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let compose = crate::ComposeFile::parse(&text, path)?;
+        self.engine_policy.validate_project(&compose)?;
+        let UpdateSelection {
+            requested,
+            asked,
+            requested_names,
+            previous_graphs,
+            generated_adapter,
+        } = select_update(path, &text, &compose, workers)?;
+        let primary = requested.first().map(String::as_str);
         if requested_names.is_empty() && generated_adapter.is_none() {
             crate::report::daemon_line("Everything already up to date.", false);
             if let Some(operation) = crate::operation::active(&operation_id) {
@@ -1747,8 +2315,7 @@ impl Daemon {
                 std::iter::empty::<&OpResult>(),
             ));
         }
-        crate::report::update_begin(path, &operation_id, &requested_names);
-        let _overlay = UpdateOverlayGuard::new(path, &operation_id);
+        overlay.begin(&requested_names);
         let (roots, all_explicit_exact_unchanged) = update_roots(&compose, &asked)?;
 
         if all_explicit_exact_unchanged && !roots.is_empty() {
@@ -1758,16 +2325,18 @@ impl Daemon {
                     .get(primary)
                     .and_then(|container| container.version.clone())
             });
-            // A retry finishes what a failed rebuild left (spec 5.3).
-            if let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
-                path,
-                "update",
-                &operation_id,
-                primary,
-                &requested,
-                version.clone(),
-            ))
-            .await?
+            // A retry finishes what a failed rebuild left (spec 5.3). Not while staging: that
+            // would rebuild and restart on the engine about to be replaced.
+            if !staging
+                && let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
+                    path,
+                    "update",
+                    &operation_id,
+                    primary,
+                    &requested,
+                    version.clone(),
+                ))
+                .await?
             {
                 return Ok(outcome);
             }
@@ -1781,14 +2350,6 @@ impl Daemon {
                 std::iter::empty::<&OpResult>(),
             ));
         }
-
-        let concrete_before = crate::lockfile::concrete_versions(&compose)?;
-        let previous_graphs = if workers.is_empty() {
-            previous_graphs
-        } else {
-            crate::lockfile::graphs(path)?
-        };
-        let generated = generated_dependencies(&text, &compose, &previous_graphs)?;
 
         for worker in &requested_names {
             crate::report::update_status(
@@ -1804,125 +2365,30 @@ impl Daemon {
                     .await;
             }
         }
-        let mut declared = compose.clone();
-        crate::lockfile::attach(&mut declared)?;
-        let namespace = self.project_namespace(&declared);
-        // The generated adapter goes once this edit leaves no VM needing it.
-        let allow_remove = !crate::sandbox::needs(&declared, &namespace).is_empty();
-        let plan = self
-            .prepare(
-                &operation_id,
-                crate::dependencies::plan(
-                    &declared,
-                    &roots,
-                    &crate::dependencies::Policy::Update {
-                        generated: generated.clone(),
-                    },
-                ),
-            )
-            .await??;
-        let operation = crate::operation::active(&operation_id);
-        for alias in &plan.aliases {
-            crate::registry::warn_alias(
-                &alias.container,
-                &alias.reference,
-                Some(&alias.canonical),
-                operation.as_deref(),
-            )
-            .await;
-        }
-        let planned = plan
-            .containers
-            .iter()
-            .map(|container| container.key.clone())
-            .collect::<BTreeSet<_>>();
-        let UpdateEdit {
-            mut edited,
+        let ResolvedUpdate {
+            edited,
+            current,
+            mut prepared,
+            planned,
             yaml_changed,
-            mut selected_versions,
-            selections,
-            resolved_graphs,
-        } = apply_update_plan(&text, &compose, &previous_graphs, &roots, plan)?;
-        // A generated dependency no updated graph includes any more, but that
-        // something else still starts after, is left as it is. Say so rather
-        // than let it silently stop moving.
-        if workers.is_empty() {
-            for key in generated
-                .iter()
-                .filter(|key| !planned.contains(*key) && generated_adapter.as_ref() != Some(*key))
-            {
-                if crate::edit::is_generated_container(&edited, key)? {
-                    crate::report::daemon_line(
-                        &format!(
-                            "{key}: not updated, because no updated dependency graph includes it any more; \
-                             update it with compose::update worker={key}@latest or remove it"
-                        ),
-                        true,
-                    );
-                }
-            }
-        }
-
-        let mut current = crate::ComposeFile::parse(&edited, path)?;
+            package_changed,
+            topology_changed,
+            changed_versions,
+            ..
+        } = self
+            .resolve_update(
+                path,
+                &text,
+                &compose,
+                workers,
+                previous_graphs,
+                generated_adapter.as_ref(),
+                &roots,
+                Some(&operation_id),
+            )
+            .await?;
+        let operation = crate::operation::active(&operation_id);
         let package_cache = crate::state::StateStore::package_cache()?;
-        let mut force = selected_versions.keys().cloned().collect();
-        let mut prepared = self
-            .prepare(
-                &operation_id,
-                crate::lockfile::prepare_metadata_with_plan(
-                    &mut current,
-                    &force,
-                    &selected_versions,
-                    &selections,
-                ),
-            )
-            .await??;
-        let migration = self
-            .prepare(
-                &operation_id,
-                crate::sandbox::migrate(path, &mut edited, &mut current, &mut prepared),
-            )
-            .await??;
-        let adapter = self
-            .prepare(
-                &operation_id,
-                crate::sandbox::apply_adapter_change(
-                    path,
-                    &mut edited,
-                    &mut current,
-                    &namespace,
-                    &mut prepared,
-                    &mut force,
-                    &mut selected_versions,
-                    true,
-                    allow_remove,
-                ),
-            )
-            .await??;
-        let yaml_changed = yaml_changed || adapter.is_some() || migration.is_some();
-        let topology_changed = runtime_topology_changed(&compose, &current);
-        for (root, nodes) in resolved_graphs {
-            // Updating a generated adapter asks for a version, not for the adapter: a graph root
-            // would keep it after the last VM.
-            if !(generated.contains(&root) && generated_adapter.as_ref() == Some(&root)) {
-                prepared.replace_graph(&root, nodes);
-            }
-        }
-        let package_changed = selected_versions
-            .keys()
-            .any(|container| prepared.package_changed(container));
-        let changed_versions: BTreeMap<String, (Option<String>, String)> = selected_versions
-            .keys()
-            .filter(|worker| prepared.package_changed(worker))
-            .filter_map(|worker| {
-                prepared.resolved_version(worker).map(|to| {
-                    (
-                        worker.clone(),
-                        (concrete_before.get(worker).cloned(), to.to_string()),
-                    )
-                })
-            })
-            .collect();
         for (worker, (from, to)) in &changed_versions {
             let detail = version_message("Updating", from.as_deref(), to);
             crate::report::update_status(path, &operation_id, worker, &detail, false);
@@ -1931,18 +2397,28 @@ impl Daemon {
             }
         }
         let acquired = self
-            .prepare(&operation_id, prepared.install(&package_cache))
+            .prepare(
+                &operation_id,
+                crate::operation::reporting_downloads(
+                    operation.clone(),
+                    prepared.install(&package_cache),
+                ),
+            )
             .await
             .and_then(|result| result);
         if let Err(error) = acquired {
-            for (worker, (from, to)) in &changed_versions {
-                let detail = format!(
-                    "{}: {error}",
-                    version_message("Update failed", from.as_deref(), to)
-                );
-                crate::report::update_failed(path, &operation_id, worker, &detail);
-                if let Some(operation) = crate::operation::active(&operation_id) {
-                    operation.emit(Some(worker), "failed", detail).await;
+            // A staging's rows are settled by its guard: the engine update
+            // prints the cause once, and a cancelled one leaves them cancelled.
+            if !staging {
+                for (worker, (from, to)) in &changed_versions {
+                    let detail = format!(
+                        "{}: {error}",
+                        version_message("Update failed", from.as_deref(), to)
+                    );
+                    crate::report::update_failed(path, &operation_id, worker, &detail);
+                    if let Some(operation) = crate::operation::active(&operation_id) {
+                        operation.emit(Some(worker), "failed", detail).await;
+                    }
                 }
             }
             return Err(error);
@@ -1952,16 +2428,17 @@ impl Daemon {
             .map(str::to_string);
 
         if !yaml_changed && !prepared.changed() {
-            // A retry finishes what a failed rebuild left (spec 5.3).
-            if let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
-                path,
-                "update",
-                &operation_id,
-                primary,
-                &requested,
-                version.clone(),
-            ))
-            .await?
+            // A retry finishes what a failed rebuild left (spec 5.3), but not while staging.
+            if !staging
+                && let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
+                    path,
+                    "update",
+                    &operation_id,
+                    primary,
+                    &requested,
+                    version.clone(),
+                ))
+                .await?
             {
                 return Ok(outcome);
             }
@@ -1985,6 +2462,36 @@ impl Daemon {
         }
 
         self.prepare(&operation_id, std::future::ready(())).await?;
+        if let Some(stage) = stage {
+            // The engine update writes and restarts these, and reports how that
+            // ends; here they are only prepared. Every row this update opened
+            // is settled, dependencies moving with it included.
+            for (worker, (from, to)) in &changed_versions {
+                let detail = version_message(PREPARED, from.as_deref(), to);
+                crate::report::update_status(path, &operation_id, worker, &detail, true);
+            }
+            for worker in requested_names
+                .iter()
+                .filter(|worker| !changed_versions.contains_key(*worker))
+            {
+                crate::report::update_status(path, &operation_id, worker, UP_TO_DATE, true);
+            }
+            *stage = Some(StagedUpdate {
+                path: path.to_path_buf(),
+                text,
+                edited,
+                prepared,
+                changed_versions,
+            });
+            return Ok(MutationOutcome::from_operations(
+                OpStatus::Ok,
+                true,
+                primary,
+                Some(&requested),
+                version,
+                std::iter::empty::<&OpResult>(),
+            ));
+        }
         crate::lifecycle::materialize_packages(path, &package_cache, &prepared).await?;
         persist_mutation(path, &text, &edited, &prepared)?;
 
@@ -2101,7 +2608,10 @@ impl Daemon {
 
         let path = path.as_path();
         let _mutation = self
-            .prepare(&operation_id, self.lock_mutation(path))
+            .prepare(
+                &operation_id,
+                self.lock_mutation(path, "compose::remove", &operation_id),
+            )
             .await?;
         let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
             path: path.to_path_buf(),
@@ -2233,7 +2743,10 @@ impl Daemon {
         self.validate_engine_policy_file(path)?;
         if let Some(key) = container {
             let _mutation = self
-                .prepare(&operation_id, self.lock_mutation(path))
+                .prepare(
+                    &operation_id,
+                    self.lock_mutation(path, "compose::restart", &operation_id),
+                )
                 .await?;
             let project = self
                 .prepare_start_project(path, false, &self.cancellation(&operation_id))
@@ -2250,7 +2763,10 @@ impl Daemon {
         }
 
         let _mutation = self
-            .prepare(&operation_id, self.lock_mutation(path))
+            .prepare(
+                &operation_id,
+                self.lock_mutation(path, "compose::restart", &operation_id),
+            )
             .await?;
         let (down, up) = self.restart_project(path, None, &operation_id).await?;
         Ok(MutationOutcome::from_operations(
@@ -2303,20 +2819,127 @@ impl Daemon {
         self.projects.lock().await.remove(&key);
     }
 
-    /// Acquires the mutation lock for one canonical compose-file path.
-    async fn lock_mutation(&self, file: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    /// The mutation lock of one canonical compose-file path.
+    async fn mutation_lock(&self, file: &Path) -> (PathBuf, Arc<MutationLock>) {
         let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        let lock = {
-            let mut mutations = self.mutations.lock().await;
-            Arc::clone(
-                mutations
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
-        let guard = lock.lock_owned().await;
+        let mut mutations = self.mutations.lock().await;
+        let entry = Arc::clone(mutations.entry(key.clone()).or_default());
+        (key, entry)
+    }
+
+    /// Acquires the mutation lock for one canonical compose-file path, for `kind` (the compose
+    /// function, such as `compose::update`) running as `operation_id`.
+    async fn lock_mutation(
+        &self,
+        file: &Path,
+        kind: &'static str,
+        operation_id: &str,
+    ) -> MutationGuard {
+        let (_, entry) = self.mutation_lock(file).await;
+        let held = Arc::clone(&entry.lock).lock_owned().await;
+        *entry
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((kind, operation_id.to_string()));
         crate::report::mutation_begin(file);
-        guard
+        MutationGuard { entry, _held: held }
+    }
+
+    /// Every project's mutation lock, taken now or not at all: an engine update holds them all
+    /// until its restart, and refuses to start behind another edit, naming it.
+    pub(crate) async fn try_lock_every_mutation(
+        &self,
+        owner: &Path,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+        let mut files = self.project_files().await;
+        files.push(owner.to_path_buf());
+        let mut guards = Vec::new();
+        for file in files {
+            let (key, entry) = self.mutation_lock(&file).await;
+            if guards
+                .iter()
+                .any(|(held, _): &(PathBuf, tokio::sync::OwnedMutexGuard<()>)| *held == key)
+            {
+                continue;
+            }
+            match Arc::clone(&entry.lock).try_lock_owned() {
+                Ok(guard) => guards.push((key, guard)),
+                Err(_) => {
+                    return Err(ComposeError::MutationInProgress {
+                        path: key,
+                        holder: self.mutation_holder(&entry).await,
+                    });
+                }
+            }
+        }
+        Ok(guards.into_iter().map(|(_, guard)| guard).collect())
+    }
+
+    /// What holds `entry`, when it is known: its operation id only when a client can follow
+    /// it (an `up`, `down` or `restart` called without a progress stream has none).
+    async fn mutation_holder(&self, entry: &MutationLock) -> Option<crate::error::MutationHolder> {
+        let (kind, operation_id) = entry
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let followable = self.operations.get(&operation_id).await.is_some();
+        Some(crate::error::MutationHolder {
+            kind,
+            operation_id: followable.then_some(operation_id),
+        })
+    }
+
+    pub(crate) fn engine_policy(&self) -> &EnginePolicy {
+        &self.engine_policy
+    }
+
+    pub(crate) fn latest_releases(&self) -> &crate::engine_update::LatestReleases {
+        &self.latest_releases
+    }
+
+    /// Marks an engine update as running, or no longer; `false` when one already was. No longer
+    /// running, it forgets the update's operation.
+    pub(crate) fn set_engine_update_running(&self, running: bool) -> bool {
+        let changed = self
+            .engine_update_running
+            .send_if_modified(|state| std::mem::replace(state, running) != running);
+        if !running {
+            *self
+                .engine_update_operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        changed
+    }
+
+    /// Names the running engine update's operation, which the refusals name from now on.
+    pub(crate) fn name_engine_update(&self, operation_id: &str) {
+        *self
+            .engine_update_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(operation_id.to_string());
+    }
+
+    /// The refusal of a change while an engine update runs: names the update's operation once
+    /// it has one (not yet while the update is still being accepted).
+    pub(crate) fn engine_update_running(&self) -> ComposeError {
+        ComposeError::EngineUpdateRunning {
+            operation_id: self
+                .engine_update_operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// `ENGINE_UPDATE_RUNNING` while an engine update runs.
+    pub(crate) fn refuse_during_engine_update(&self) -> Result<()> {
+        if *self.engine_update_running.borrow() {
+            return Err(self.engine_update_running());
+        }
+        Ok(())
     }
 
     /// Spec 5.3 for an `operation` (`add` or `update`) that changed packages: rebuilds `keys` while
@@ -2486,6 +3109,90 @@ impl Daemon {
         )))
     }
 
+    /// An add of workers the file already declares, retried after one of them failed to start or
+    /// was stopped: the requested workers that do not run start, with the workers they depend on,
+    /// as `compose::up container=<key>` starts each, and the outcome is theirs. Adding a worker asks
+    /// for it to run: answering that nothing changed would leave it down. `None` when every
+    /// requested worker already runs. The caller holds the mutation lock.
+    ///
+    /// They start in one plan, as one `compose::up` of several containers would: the progress
+    /// counts each once, a required worker that fails stops the starts not yet begun and rolls
+    /// back what this start began, and so does a cancel.
+    async fn start_requested_not_running(
+        &self,
+        path: &Path,
+        operation_id: &str,
+        primary: &str,
+        requested: &[String],
+        version: Option<String>,
+    ) -> Result<Option<MutationOutcome>> {
+        let cancelled = || ComposeError::OperationCancelled {
+            operation_id: operation_id.to_string(),
+        };
+        // Waited through: `is_running` waits for the project, which a crash restart holds until
+        // it ends, and a cancel of the add should not wait for that.
+        let shutdown = self.cancellation(operation_id);
+        let loaded = shutdown
+            .run(self.loaded_project(path))
+            .await
+            .ok_or_else(cancelled)?;
+        let mut not_running = Vec::new();
+        for key in requested {
+            let running = match &loaded {
+                Some(project) => shutdown
+                    .run(project.is_running(key))
+                    .await
+                    .ok_or_else(cancelled)?,
+                None => false,
+            };
+            if !running && !not_running.contains(key) {
+                not_running.push(key.clone());
+            }
+        }
+        if not_running.is_empty() {
+            return Ok(None);
+        }
+        crate::report::daemon_line(
+            &format!(
+                "{}: declared but not running; starting as compose::up would",
+                not_running.join(", ")
+            ),
+            false,
+        );
+        // The preparation `compose::up container=<key>` makes, the whole file's: its packages, its
+        // sandbox migration and adapter, and the lock the loaded project holds. The add has just
+        // resolved and installed the whole file's packages too, so a broken one failed it already.
+        // On top, this loads the project when it is not loaded and puts back a package gone from
+        // the cache; like `compose::up`, the outcome counts none of that as a change.
+        let project = self.prepare_start_project(path, false, &shutdown).await;
+        if shutdown.requested() {
+            return Err(cancelled());
+        }
+        let project = project?;
+        crate::report::containers_starting();
+        let Some(up) = project
+            .up_targets_until_shutdown(&not_running, format!("{operation_id}-up"), shutdown)
+            .await
+        else {
+            return Err(cancelled());
+        };
+        // A start that failed still changed the project: it ran what the worker's start runs up to
+        // the failure (its build, its `pre_run` hook, its process) and recorded the failure.
+        let changed = up.changed
+            || up
+                .containers
+                .iter()
+                .any(|result| result.state == crate::state::ChildStatus::Failed);
+        Ok(Some(MutationOutcome::from_operations(
+            up.status,
+            changed,
+            Some(primary),
+            Some(requested),
+            version,
+            std::iter::once(&up),
+        )))
+    }
+
     /// The build gate of the project `file` names.
     async fn build_gate(&self, file: &Path) -> Arc<BuildGate> {
         let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
@@ -2593,7 +3300,7 @@ impl Daemon {
         // Admission covers queued callers as well as active preparation and scripts.
         let (project, plan) = {
             let _mutation = cancel
-                .run(self.lock_mutation(path))
+                .run(self.lock_mutation(path, "compose::build", &operation_id))
                 .await
                 .ok_or_else(cancelled)?;
             let mut current = ComposeFile::load(path)?;
@@ -2640,7 +3347,11 @@ impl Daemon {
         // Close admission before waiting for mutation: preparation may own a new adapter.
         let admitted = async {
             let stopping = gate.stop(scope).await;
-            (stopping, self.lock_mutation(path).await)
+            (
+                stopping,
+                self.lock_mutation(path, "compose::down", &operation_id)
+                    .await,
+            )
         };
         // A `down` its caller follows (`iii call` with a stream) runs as an operation the caller
         // can cancel: checked before any build is stopped, and while it waits for the mutation
@@ -2783,6 +3494,7 @@ impl Daemon {
     /// down mid-reply would leave them holding a broken socket instead of an
     /// answer.
     pub async fn request_stop(&self) -> serde_json::Value {
+        crate::engine_update::note_user_stop();
         self.shutdown.cancel();
         self.operations.cancel_all().await;
         self.stop_requested
@@ -2794,6 +3506,15 @@ impl Daemon {
             "daemon_pid": std::process::id(),
             "stopping": projects.keys().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         })
+    }
+
+    /// Asks the serve loop to stop the daemon as `compose::stop` does, without cancelling the
+    /// operations it answers for: an engine update restarts the process, and its operation
+    /// continues there.
+    pub(crate) async fn request_restart(&self) {
+        self.shutdown.cancel();
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn stop_requested(&self) -> bool {
@@ -3168,6 +3889,24 @@ fn rebuild_retry(operation: &str, cascaded: bool) -> String {
     }
 }
 
+/// An update resolved and installed into the package cache, not yet written: see
+/// [`Daemon::stage_update`].
+pub(crate) struct StagedUpdate {
+    path: PathBuf,
+    text: String,
+    edited: String,
+    prepared: crate::lockfile::PreparedLock,
+    /// Each worker that moves, from the version it had (if known) to the one it gets.
+    pub(crate) changed_versions: BTreeMap<String, (Option<String>, String)>,
+}
+
+impl StagedUpdate {
+    /// Writes the file and the lock it prepared. The project picks them up when it next starts.
+    pub(crate) fn persist(&self) -> Result<()> {
+        persist_mutation(&self.path, &self.text, &self.edited, &self.prepared)
+    }
+}
+
 /// Persists one compose mutation while keeping its YAML and lock consistent.
 ///
 /// The lock writer is atomic by itself. If it fails after the compose file was
@@ -3436,8 +4175,45 @@ pub(crate) fn expand_graph(
         }
     }
     if order.len() != declarable.len() {
+        // Whatever is left waits on itself: name the cycle among it, each
+        // edge after the release that declares it.
+        let ordered: BTreeSet<&String> = order.iter().collect();
+        let left: Vec<(&String, Vec<String>)> = declarable
+            .iter()
+            .filter(|name| !ordered.contains(name))
+            .map(|name| {
+                let requires = graph
+                    .edges
+                    .iter()
+                    .filter(|(from, to)| from == name && to != name && declarable.contains(to))
+                    .map(|(_, to)| to.clone())
+                    .collect();
+                (name, requires)
+            })
+            .collect();
+        let graph = left
+            .iter()
+            .map(|(name, requires)| (name.as_str(), requires.as_slice()));
+        let Some(cycle) = crate::dag::find_cycle(graph) else {
+            return Err(ComposeError::DependencyCycle {
+                path: "unresolved registry dependencies".to_string(),
+                cycle: Vec::new(),
+                edges: Vec::new(),
+            });
+        };
+        let (registry, _) = crate::registry::split_reference(reference);
+        let edges = crate::dag::cycle_edges(&cycle, |from, _| {
+            nodes
+                .get(from)
+                .map(|node| crate::dag::EdgeOrigin::Registry {
+                    package: crate::dependencies::release_label(&registry, from, &node.version),
+                })
+        })
+        .unwrap_or_default();
         return Err(ComposeError::DependencyCycle {
-            path: "unresolved registry dependencies".to_string(),
+            path: cycle.join(" -> "),
+            cycle,
+            edges,
         });
     }
 
@@ -3662,6 +4438,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_refusals_name_the_operation_that_holds_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(&path, "workers: []\n").unwrap();
+        let key = path.canonicalize().unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("refusal-holder-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let holder = |error: ComposeError| match error {
+            ComposeError::MutationInProgress { path, holder } => {
+                assert_eq!(path, key);
+                holder
+            }
+            other => panic!("{other}"),
+        };
+
+        // A followable operation is named with its kind.
+        daemon
+            .operations
+            .create_with_id("compose:demo-update".to_string(), 1)
+            .await
+            .unwrap();
+        let held = daemon
+            .lock_mutation(&path, "compose::update", "compose:demo-update")
+            .await;
+        let refused = daemon.try_lock_every_mutation(&path).await.unwrap_err();
+        assert_eq!(refused.code(), "MUTATION_IN_PROGRESS");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("compose::update is running on "),
+            "{refused}"
+        );
+        assert_eq!(
+            holder(refused),
+            Some(crate::error::MutationHolder {
+                kind: "compose::update",
+                operation_id: Some("compose:demo-update".to_string()),
+            })
+        );
+        drop(held);
+
+        // One no client can follow (an `up`, `down` or `restart` called without a stream) is
+        // named by its kind only.
+        let held = daemon
+            .lock_mutation(&path, "compose::restart", "4f0e-not-an-operation")
+            .await;
+        assert_eq!(
+            holder(daemon.try_lock_every_mutation(&path).await.unwrap_err()),
+            Some(crate::error::MutationHolder {
+                kind: "compose::restart",
+                operation_id: None,
+            })
+        );
+        drop(held);
+
+        // Released, the lock forgets its holder and an engine update takes it.
+        let every = daemon.try_lock_every_mutation(&path).await.unwrap();
+        assert_eq!(every.len(), 1);
+        drop(every);
+
+        // The engine update's refusal names its operation once it has one, and forgets it
+        // when it ends.
+        assert!(daemon.set_engine_update_running(true));
+        let running = |daemon: &Daemon| match daemon.refuse_during_engine_update().unwrap_err() {
+            ComposeError::EngineUpdateRunning { operation_id } => operation_id,
+            other => panic!("{other}"),
+        };
+        assert_eq!(running(&daemon), None);
+        // So is a check of what an update would move: the file and its lock are about to change.
+        let check = daemon.update_check(Some(&path), &[]).await.unwrap_err();
+        assert_eq!(check.code(), "ENGINE_UPDATE_RUNNING", "{check}");
+        daemon.name_engine_update("compose:demo-engine-update");
+        assert_eq!(
+            running(&daemon).as_deref(),
+            Some("compose:demo-engine-update")
+        );
+        assert_eq!(
+            daemon.engine_update_running().to_string(),
+            "an engine update is running (operation compose:demo-engine-update); try again \
+             once it finished"
+        );
+        assert!(daemon.set_engine_update_running(false));
+        daemon.refuse_during_engine_update().unwrap();
+        assert!(daemon.set_engine_update_running(true));
+        assert_eq!(running(&daemon), None);
+        daemon.set_engine_update_running(false);
+    }
+
+    #[tokio::test]
+    async fn update_check_refuses_an_overlapping_engine_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  worker:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("check-overlap-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        daemon.project(&path).await.unwrap();
+        for finished in [false, true] {
+            // Hold file selection after admission, without racing a timer.
+            let projects = daemon.projects.lock().await;
+            let mut check = Box::pin(daemon.update_check(None, &[]));
+            assert!(futures::poll!(check.as_mut()).is_pending());
+            assert!(daemon.set_engine_update_running(true));
+            daemon.name_engine_update("engine-1");
+            if finished {
+                assert!(daemon.set_engine_update_running(false));
+            }
+            drop(projects);
+            let error = check.await.unwrap_err();
+            assert_eq!(error.code(), "ENGINE_UPDATE_RUNNING");
+            if !finished {
+                assert!(error.to_string().contains("engine-1"));
+                assert!(daemon.set_engine_update_running(false));
+            }
+            daemon.update_check(None, &[]).await.unwrap();
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn remote_stop_cancels_pending_and_future_preparation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.yaml");
@@ -3671,7 +4578,7 @@ mod tests {
             None,
             EnginePolicy::External,
         );
-        let _lock = daemon.lock_mutation(&path).await;
+        let _lock = daemon.lock_mutation(&path, "compose::add", "test").await;
         let mut up = Box::pin(daemon.up(Some(&path), None, "queued".into()));
         assert!(futures::poll!(up.as_mut()).is_pending());
         daemon.request_stop().await;
@@ -3725,7 +4632,7 @@ mod tests {
             None,
             EnginePolicy::External,
         );
-        let _mutation = daemon.lock_mutation(&path).await;
+        let _mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
         let (sender, receiver) = tokio::sync::watch::channel(false);
         let up = daemon.up_until_shutdown(
             Some(&path),
@@ -3830,7 +4737,7 @@ mod tests {
 
         // A subsequent attempt must still commit the prepared lock and load
         // the project once the contended lock is available again.
-        let _mutation = daemon.lock_mutation(&path).await;
+        let _mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
         daemon
             .prepare_start_project(&path, false, &daemon.shutdown.signal())
             .await
@@ -3935,9 +4842,12 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(lock_path).unwrap(), before);
         assert!(daemon.loaded().await.is_empty());
-        let _mutation = tokio::time::timeout(Duration::from_secs(1), daemon.lock_mutation(&path))
-            .await
-            .expect("cancelled preparation must release the mutation lock");
+        let _mutation = tokio::time::timeout(
+            Duration::from_secs(1),
+            daemon.lock_mutation(&path, "compose::add", "test"),
+        )
+        .await
+        .expect("cancelled preparation must release the mutation lock");
         daemon.shutdown().await;
     }
 
@@ -4140,6 +5050,7 @@ containers:
             containers: vec![api.clone()],
             aliases: Vec::new(),
             selected_versions: BTreeMap::from([("api".to_string(), "2.0.0".to_string())]),
+            resolved_releases: BTreeMap::new(),
         };
 
         let edit = apply_update_plan(&text, &compose, &previous, &[api], plan).unwrap();
@@ -4147,7 +5058,7 @@ containers:
             crate::ComposeFile::parse(&edit.edited, tmp.path().join("worker-compose.yaml"))
                 .unwrap();
 
-        assert!(edit.yaml_changed);
+        assert_ne!(edit.edited, text);
         assert_eq!(
             edited
                 .containers
@@ -4197,6 +5108,7 @@ containers:
             containers: vec![api.clone()],
             aliases: Vec::new(),
             selected_versions: BTreeMap::from([("api".to_string(), "2.0.0".to_string())]),
+            resolved_releases: BTreeMap::new(),
         };
 
         let edit = apply_update_plan(&text, &compose, &previous, &[api], plan).unwrap();
@@ -4205,7 +5117,6 @@ containers:
         assert!(edited.containers.contains_key("owned-dep"));
         assert_eq!(edited.containers["api"].start_after, vec!["owned-dep"]);
         assert!(!edit.resolved_graphs["api"].contains("owned-dep"));
-        assert!(!edit.yaml_changed);
         assert_eq!(edit.edited, text);
     }
 
@@ -4288,7 +5199,6 @@ containers:
         .expect("a worker both requested and needed by another request is declared once");
         let edit = apply_update_plan(text, &compose, &graphs, &roots, plan).unwrap();
 
-        assert!(!edit.yaml_changed, "{}", edit.edited);
         assert_eq!(edit.edited, text);
         assert_eq!(
             edit.selected_versions,
@@ -4373,9 +5283,437 @@ containers:
             edited.containers["shell"].start_after,
             vec!["local-db", "helper"]
         );
-        assert!(!edit.yaml_changed);
         assert_eq!(edit.edited, text);
         assert!(!runtime_topology_changed(&compose, &edited));
+    }
+
+    #[tokio::test]
+    async fn update_cycle_names_the_origin_of_each_edge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://harness\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let graphs = BTreeMap::new();
+        let asked = workers_to_update(
+            &compose,
+            &["harness".to_string()],
+            &BTreeSet::new(),
+            &graphs,
+        )
+        .unwrap();
+        let (roots, _) = update_roots(&compose, &asked).unwrap();
+        let plan = crate::dependencies::plan_with(
+            &compose,
+            &roots,
+            &crate::dependencies::Policy::Update {
+                generated: BTreeSet::new(),
+            },
+            |_, _, _, _| async move {
+                Ok(crate::registry::Graph {
+                    selections: BTreeMap::new(),
+                    root: None,
+                    nodes: vec![
+                        registry_node("harness", "1.11.6"),
+                        registry_node("ade", "1.16.0"),
+                    ],
+                    edges: vec![("harness".to_string(), "ade".to_string())],
+                })
+            },
+            |key, _, _, _| async move { Ok(registry_node(&key, "1.16.0")) },
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &graphs, &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "dependency cycle: ade -> harness -> ade (ade -> harness: start_after in \
+             worker-compose.yaml, not required by ade@1.16.0; harness -> ade: required by \
+             harness@1.11.6). To break it, remove harness from ade's start_after in \
+             worker-compose.yaml"
+        );
+    }
+
+    /// Plans an update of `worker` against a registry whose graph for it has
+    /// `nodes` and `edges`, and whose other releases resolve to `1.16.0`.
+    async fn plan_update_of(
+        compose: &crate::ComposeFile,
+        worker: &str,
+        nodes: Vec<crate::registry::Node>,
+        edges: Vec<(String, String)>,
+    ) -> Result<(Vec<crate::edit::NewContainer>, crate::dependencies::Plan)> {
+        let graphs = BTreeMap::new();
+        let asked = workers_to_update(compose, &[worker.to_string()], &BTreeSet::new(), &graphs)?;
+        let (roots, _) = update_roots(compose, &asked)?;
+        let plan = crate::dependencies::plan_with(
+            compose,
+            &roots,
+            &crate::dependencies::Policy::Update {
+                generated: BTreeSet::new(),
+            },
+            move |_, _, _, _| {
+                let graph = crate::registry::Graph {
+                    selections: BTreeMap::new(),
+                    root: None,
+                    nodes: nodes.clone(),
+                    edges: edges.clone(),
+                };
+                async move { Ok(graph) }
+            },
+            |key, _, _, _| async move { Ok(registry_node(&key, "1.16.0")) },
+        )
+        .await?;
+        Ok((roots, plan))
+    }
+
+    #[tokio::test]
+    async fn update_cycle_hint_removes_the_edge_a_resolved_release_does_not_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        // `a` is outside the update, so its pinned release may still need `b`.
+        // `c` is resolved by it, and its release needs nothing.
+        let text = concat!(
+            "containers:\n",
+            "  a:\n    worker: package://a\n    version: '1.0.0'\n    start_after: [b]\n",
+            "  b:\n    worker: package://b\n    version: latest\n",
+            "  c:\n    worker: package://c\n    version: latest\n    start_after: [a]\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "b",
+            vec![registry_node("b", "2.0.0"), registry_node("c", "1.16.0")],
+            vec![("b".to_string(), "c".to_string())],
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "dependency cycle: a -> b -> c -> a (a -> b: start_after in worker-compose.yaml; \
+             b -> c: required by b@2.0.0; c -> a: start_after in worker-compose.yaml, not \
+             required by c@1.16.0). To break it, remove a from c's start_after in \
+             worker-compose.yaml"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_cycle_without_a_resolved_edge_names_every_compose_file_edge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  a:\n    worker: package://a\n    version: latest\n    start_after: [b]\n",
+            "  b:\n    worker: package://b\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "b",
+            vec![registry_node("b", "2.0.0"), registry_node("a", "1.16.0")],
+            vec![("b".to_string(), "a".to_string())],
+        )
+        .await
+        .unwrap();
+        let mut resolved = resolved_edges(&plan);
+        // As if `a` were left to its own pin: nothing says its release can do
+        // without `b`.
+        resolved.remove("a");
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err();
+
+        assert!(
+            error.to_string().ends_with(
+                "To break it, once the container no longer needs it, remove b from a's \
+                 start_after in worker-compose.yaml"
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_cycle_escapes_control_characters_in_the_file_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A name that would clear the screen if printed verbatim.
+        let path = tmp.path().join("worker\u{1b}[2J.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://harness\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "harness",
+            vec![
+                registry_node("harness", "1.11.6"),
+                registry_node("ade", "1.16.0"),
+            ],
+            vec![("harness".to_string(), "ade".to_string())],
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let message = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err()
+            .to_string();
+
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+        assert!(
+            message.contains("start_after in worker\\u{1b}[2J.yaml"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_cycle_names_a_custom_registry_by_its_effective_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://registry.example.test/ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://registry.example.test/harness\n",
+            "    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "harness",
+            vec![
+                registry_node("harness", "1.11.6"),
+                registry_node("ade", "1.16.0"),
+            ],
+            vec![("harness".to_string(), "ade".to_string())],
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("harness -> ade: required by registry.example.test/harness@1.11.6"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cycle_inside_the_registry_graph_names_each_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  harness:\n    worker: package://harness\n    version: latest\n",
+            "  ade:\n    worker: package://ade\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+
+        let error = plan_update_of(
+            &compose,
+            "harness",
+            vec![
+                registry_node("harness", "1.11.6"),
+                registry_node("ade", "1.16.0"),
+                registry_node("tool", "1.0.0"),
+            ],
+            vec![
+                ("harness".to_string(), "ade".to_string()),
+                ("harness".to_string(), "tool".to_string()),
+                ("ade".to_string(), "harness".to_string()),
+            ],
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "dependency cycle: ade -> harness -> ade (ade -> harness: required by \
+             ade@1.16.0; harness -> ade: required by harness@1.11.6)"
+        );
+    }
+
+    /// A registry that answers each worker's resolve with one host binary, by worker and
+    /// selector: `(worker, selector, version)`, where a `None` selector answers every one.
+    async fn release_registry(releases: &[(&str, Option<&str>, &str)]) -> wiremock::MockServer {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        for (worker, selector, version) in releases {
+            let mut body = serde_json::json!({ "worker": worker });
+            if let Some(selector) = selector {
+                body["version"] = (*selector).into();
+            }
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .and(matchers::body_partial_json(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "graph": [{
+                        "name": worker,
+                        "version": version,
+                        "type": "binary",
+                        "binaries": { (crate::registry::host_target()): {
+                            // One digest per release: the same digest is the same package.
+                            "sha256": format!("{:0>64}", version.replace('.', "")),
+                            "url": format!("{}/{worker}-{version}.tar.gz", server.uri()),
+                        }},
+                    }],
+                    "edges": [],
+                })))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn update_check_answers_what_the_update_would_move_and_changes_nothing() {
+        use crate::update_plan::{StayReason, WorkerChange};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let text = "containers:\n  tool: {worker: package://tool, version: ^1}\n  pinned: {worker: package://pinned, version: 2.0.0}\n  app: {worker: path://./app, scripts: {build: '', run: ./app}}\n";
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let installed =
+            release_registry(&[("tool", None, "1.1.0"), ("pinned", None, "2.0.0")]).await;
+        crate::registry::TEST_REGISTRY
+            .scope(installed.uri(), async {
+                let mut compose = crate::ComposeFile::parse(text, &path).unwrap();
+                crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+                    .await
+                    .unwrap()
+                    .write_if_changed()
+                    .unwrap();
+            })
+            .await;
+        let lock = std::fs::read(crate::lockfile::lock_path(&path)).unwrap();
+        let released = release_registry(&[
+            ("tool", None, "1.2.0"),
+            ("pinned", Some("2.0.0"), "2.0.0"),
+            ("pinned", Some("latest"), "2.1.0"),
+        ])
+        .await;
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("update-check-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let (named, every) = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(released.uri(), async {
+                    let named = daemon
+                        .update_check(Some(&path), &["tool".into(), "pinned".into()])
+                        .await;
+                    let every = daemon.update_check(Some(&path), &[]).await;
+                    (named, every)
+                }),
+            )
+            .await;
+        // A change in flight does not hold the check up, and the check does not hold it up.
+        let held = daemon
+            .lock_mutation(&path, "compose::update", "update-1")
+            .await;
+        let beside = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(
+                    released.uri(),
+                    daemon.update_check(Some(&path), &["tool".into()]),
+                ),
+            )
+            .await
+            .unwrap();
+        let tool = beside.workers.iter().find(|worker| worker.worker == "tool");
+        assert_eq!(tool.map(|tool| tool.change), Some(WorkerChange::Update));
+        drop(held);
+        daemon.shutdown().await;
+
+        let named = named.unwrap();
+        assert!(named.lock_changed && named.restart, "{named:?}");
+        let entry = |plan: &crate::update_plan::UpdatePlan, key: &str| {
+            plan.workers
+                .iter()
+                .find(|worker| worker.worker == key)
+                .cloned()
+                .unwrap_or_else(|| panic!("{key} is not in {plan:?}"))
+        };
+        let tool = entry(&named, "tool");
+        assert_eq!(tool.change, WorkerChange::Update);
+        assert_eq!(
+            (
+                tool.from.as_deref(),
+                tool.to.as_deref(),
+                tool.selector.as_deref()
+            ),
+            (Some("1.1.0"), Some("1.2.0"), Some("^1"))
+        );
+        let pinned = entry(&named, "pinned");
+        assert_eq!(
+            (pinned.change, pinned.reason),
+            (WorkerChange::None, Some(StayReason::Pinned))
+        );
+        assert_eq!(entry(&named, "app").reason, Some(StayReason::Path));
+
+        // Every package moves to latest, the pin too, and the file says so from then on: the
+        // plan names the selector the update would replace.
+        let every = every.unwrap();
+        assert!(every.file_changed, "{every:?}");
+        let tool = entry(&every, "tool");
+        assert_eq!(
+            (tool.change, tool.to.as_deref(), tool.selector.as_deref()),
+            (WorkerChange::Update, Some("1.2.0"), Some("latest"))
+        );
+        let pinned = entry(&every, "pinned");
+        assert_eq!(pinned.change, WorkerChange::Update, "{every:?}");
+        assert_eq!(
+            (pinned.from.as_deref(), pinned.to.as_deref()),
+            (Some("2.0.0"), Some("2.1.0"))
+        );
+        assert_eq!(
+            (pinned.selector.as_deref(), pinned.selector_from.as_deref()),
+            (Some("latest"), Some("2.0.0"))
+        );
+
+        // Nothing was written, downloaded or installed.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            std::fs::read(crate::lockfile::lock_path(&path)).unwrap(),
+            lock
+        );
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+        // The artifacts are served by the registry mock itself, so a download would show here.
+        let requests = released.received_requests().await.unwrap();
+        assert!(requests.iter().all(|request| request.method == "POST"));
     }
 
     #[test]
@@ -6237,6 +7575,51 @@ containers:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn update_check_ignores_a_temporary_adapter_selector() {
+        let server = crate::sandbox::tests::adapter_registry(&adapter_archive()).await;
+        let text = "containers:\n  vm:\n    worker: path://./vm\n    start_after: [sandbox-libkrun]\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}\n  # added by compose::add\n  sandbox-libkrun:\n    worker: package://api.workers.iii.dev/sandbox-libkrun\n    version: \"0.5.0\"\n";
+        let (_dir, path) = vm_project(text);
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("check-adapter-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        // Both latest and the adapter range resolve to the release already in the file.
+        let cache = tempfile::tempdir().unwrap();
+        let (plan, outcome) = crate::registry::TEST_REGISTRY
+            .scope(server.uri(), async {
+                let mut compose = ComposeFile::parse(text, &path).unwrap();
+                crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+                    .await
+                    .unwrap()
+                    .write_if_changed()
+                    .unwrap();
+                let workers = ["sandbox-libkrun@latest".into()];
+                let plan = daemon.update_check(Some(&path), &workers).await.unwrap();
+                let lock = crate::lockfile::lock_path(&path);
+                let before = std::fs::read(&lock).unwrap();
+                let outcome = crate::state::TEST_PACKAGE_CACHE
+                    .scope(
+                        cache.path().to_path_buf(),
+                        daemon.update(Some(&path), &workers, "adapter-update".into()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+                assert_eq!(std::fs::read(lock).unwrap(), before);
+                (plan, outcome)
+            })
+            .await;
+        daemon.shutdown().await;
+        assert!(!plan.file_changed, "{plan:?}");
+        assert!(!plan.lock_changed && !plan.changed, "{plan:?}");
+        assert_eq!(outcome.status, OpStatus::Ok, "{outcome:?}");
+        assert!(!outcome.changed(), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn update_all_refreshes_a_generated_adapter_that_is_the_only_package() {
         let server = crate::sandbox::tests::adapter_registry(&adapter_archive()).await;
 
@@ -6456,6 +7839,107 @@ containers:
         );
         assert!(crate::edit::is_generated_container(&text, "sandbox-libkrun").unwrap());
         server.verify().await;
+    }
+
+    /// `compose::add kanban@latest` writes `version: latest` and locks the release it resolved
+    /// to, and its operation gets the download's bytes: `0` of the length first, all of it last.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_at_latest_keeps_the_tag_and_reports_the_download() {
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let archive = archive_of("worker", 0o755, b"#!/bin/sh\nexec sleep 30\n");
+        let length = archive.len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/resolve"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "graph": [{
+                    "name": "kanban", "version": "0.4.2", "type": "binary",
+                    "binaries": { (crate::registry::host_targets()[0]): {
+                        "url": format!("{}/artifact", server.uri()),
+                        "sha256": hex::encode(Sha256::digest(&archive)),
+                    }},
+                }],
+                "edges": [],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/artifact"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  local: {worker: path://., scripts: {run: exit 0}}\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("add-latest-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let operation = daemon.operations.create(1).await;
+        let mut events = operation.subscribe();
+
+        let written = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(
+                    server.uri(),
+                    until_written(
+                        &path,
+                        daemon.add(
+                            Some(&path),
+                            &["kanban@latest".to_string()],
+                            operation.id().to_string(),
+                        ),
+                    ),
+                ),
+            )
+            .await;
+        let mut downloads = Vec::new();
+        while let Ok(Some(delivery)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            if let crate::operation::Delivery::Event(event) = delivery
+                && event.phase == crate::operation::DOWNLOADING_PHASE
+            {
+                downloads.push(event);
+            }
+        }
+        daemon.shutdown().await;
+
+        assert!(written, "the add never wrote the file");
+        let mut file = ComposeFile::load(&path).unwrap();
+        assert_eq!(file.containers["kanban"].version.as_deref(), Some("latest"));
+        crate::lockfile::attach(&mut file).unwrap();
+        assert_eq!(
+            file.containers["kanban"]
+                .resolved_package
+                .as_ref()
+                .map(|package| package.version.as_str()),
+            Some("0.4.2")
+        );
+        assert!(
+            downloads
+                .iter()
+                .all(|event| event.container.as_deref() == Some("kanban")),
+            "{downloads:#?}"
+        );
+        assert_eq!(
+            downloads.first().map(|event| (event.current, event.total)),
+            Some((Some(0), Some(length)))
+        );
+        assert_eq!(
+            downloads.last().map(|event| (event.current, event.total)),
+            Some((Some(length), Some(length)))
+        );
     }
 
     /// Runs `operation` until the compose file at `path` or its lock differs from before it, or
@@ -7495,7 +8979,7 @@ pub(crate) mod findings_lifecycle_tests {
             crate::daemon::EnginePolicy::External,
         );
         let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
-        let mutation = daemon.lock_mutation(&path).await;
+        let mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
         let mut api = Box::pin(daemon.build(Some(&path), Some("api"), "queued-api".into()));
         let mut web = Box::pin(daemon.build(Some(&path), Some("web"), "queued-web".into()));
         assert!(futures::poll!(api.as_mut()).is_pending());
@@ -7821,7 +9305,7 @@ pub(crate) mod findings_lifecycle_tests {
         let _cleanup = ProcessCleanup(vec![dir.path().join("build-started")]);
         let (daemon, path, build) = daemon_with_a_running_build(dir.path()).await;
         let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
-        let mutation = daemon.lock_mutation(&path).await;
+        let mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
         let mut down = Box::pin(daemon.down(Some(&path), None, "waiting-down".into()));
         assert!(futures::poll!(down.as_mut()).is_pending());
         assert!(
@@ -7902,7 +9386,7 @@ pub(crate) mod findings_lifecycle_tests {
         let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
         let project = daemon.project(&path).await.unwrap();
         let (plan, registered, signal) = {
-            let _mutation = daemon.lock_mutation(&path).await;
+            let _mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
             let plan = project.build_plan(Some("api")).await.unwrap();
             let gate = daemon.build_gate(&path).await;
             let (registered, signal) = gate.register("snapshot", plan.scope());
@@ -7910,7 +9394,7 @@ pub(crate) mod findings_lifecycle_tests {
         };
         {
             // Reconcile through the same mutation boundary production uses, not a private field write.
-            let _mutation = daemon.lock_mutation(&path).await;
+            let _mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
             let edited = original.replace("    start_after: [web]\n", "").replace(
                 &format!("echo old > {}", old_marker.display()),
                 &format!("echo new > {}", new_marker.display()),
@@ -7965,7 +9449,7 @@ pub(crate) mod findings_lifecycle_tests {
             crate::daemon::EnginePolicy::External,
         );
         let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
-        let mutation = daemon.lock_mutation(&path).await;
+        let mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
         let mut build = Box::pin(daemon.build(Some(&path), Some("api"), "failed-prepare".into()));
         assert!(futures::poll!(build.as_mut()).is_pending());
         let gate = daemon.build_gate(&path).await;

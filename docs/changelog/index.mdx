@@ -7,13 +7,264 @@ type: "reference"
 
 <Visibility for="humans">
 
-<Update label="Unreleased" description="Next release">
+<Update label="0.28.2" description="December 28, 2026">
+  ## Security fixes for listeners open to clients you do not trust
+
+  Upgrade the engine if such clients reach `iii-stream` or a worker listener with `rbac` or
+  `middleware_function_id`. Upgrade `iii-sdk` in Rust workers too. These changes also apply to setups
+  where you trust every client:
+
+  - **Host the auth function, the middleware, and the registration hooks on trusted workers.** A
+    session of a listener with `rbac` cannot register a function that a listener names in
+    `auth_function_id`, `middleware_function_id`, `on_function_registration_function_id`, or
+    `on_observer_registration_function_id`. The engine answers `FUNCTION_NAMESPACE_CONFLICT`. Connect
+    the workers that host them through a listener without `rbac`. See
+    [Write the auth function](../creating-workers/worker-manager#write-the-auth-function).
+  - **A listener's middleware also receives what observers run.** When a worker behind
+    `middleware_function_id` observes a function, each activation goes through the middleware, unless
+    the target is the worker's own function or an `engine::*` function. Register the middleware in the
+    target's namespace and forward the activation as you forward a direct call, or the target does
+    not run. The observer's `metadata` is the middleware's second argument: forward it when the target
+    needs it. See
+    [Intercept calls with middleware](../creating-workers/worker-manager#intercept-calls-with-middleware).
+  - **`iii-stream` admits only the clients its `auth_function` accepts.** The function must return an
+    object with a `context` that is not `null`. It can be empty: `{ context: {} }`. When the function
+    throws, returns no `context`, returns `unauthorized: true`, or is not registered, the client gets
+    `401`. When the stored configuration cannot be used at start, every client gets `503` until it is
+    fixed. Without an `auth_function`, every client still connects.
+  - **A session limited to namespaces stays out of `default`.** When its auth function does not grant
+    `default`, the engine holds what the session registers until it declares a namespace it may use.
+    Set the worker's `namespace` option, or `III_NAMESPACE`, to one that the auth function grants. See
+    [Scope a session to namespaces](../creating-workers/worker-manager#scope-a-session-to-namespaces).
+  - **Functions that take an object refuse an array.** The engine's own functions answer
+    `deserialization_error`, and a Rust handler whose input is a struct with named fields fails the
+    call. Send an object with named fields.
+
+  ## `compose::update-check` shows what an update would move
+
+  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+  what that update would do, without doing it: for each worker the version in the lock, the version
+  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
+  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
+  and restart the project. It resolves through the same steps as the update, then writes,
+  downloads, and restarts nothing. See
+  [Checking an update](../using-iii/compose#checking-an-update).
+
+  ## A listener can limit the size of the messages it accepts
+
+  `iii-worker-manager` takes `max_message_bytes`: the largest JSON message, in bytes, a worker may send
+  on that listener, from `65536` to `67108864` (64 MiB, the default and what every listener accepted
+  before). The engine drops a larger one without buffering it and answers its call with
+  `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
+  that sets it.
+
+  ## One restart policy for every worker in the file
+
+  `restart_default` in `worker-compose.yaml` sets the restart policy of each worker that declares no
+  `restart` itself, including the ones `compose::add` writes:
+
+  ```yaml worker-compose.yaml
+  restart_default: on-failure
+
+  containers:
+    state:
+      worker: package://state
+      version: "0.24.4"
+    migrate:
+      worker: path://./workers/migrate
+      restart: no
+  ```
+
+  An older `iii` refuses a file that has it. See
+  [Retrying a worker that fails](../using-iii/compose#retrying-a-worker-that-fails).
+
+  ## Keep a function's payloads out of its trace
+
+  A function can keep its input and output off its own `execute` span. `false` records none of its
+  calls. A predicate gets the input and records only the calls for which it returns `true`:
+
+  ```typescript
+  iii.registerFunction('notes::read', readNote, { tracePayloads: false })
+  iii.registerFunction('store::query', query, {
+    tracePayloads: (input) => (input as { db?: string } | null)?.db === 'public',
+  })
+  ```
+
+  The option is `trace_payloads` in Python, `trace_payloads` and `trace_payloads_when` in Rust, and
+  `TracePayloads` and `TracePayloadsWhen` in Go. It covers the function's own span only: observers and
+  callers record what they receive under their own settings, and an error message can still quote the
+  input.
+
+  ## Read the logs from where you left off
+
+  Each stored log line has a `sequence` number. `engine::logs::list` takes `after` and answers the
+  lines after that number, oldest first:
+
+  ```bash
+  iii call engine::logs::list --json '{"after":41}'
+  ```
+
+  The answer also has `store_id`, `last_sequence`, and `newest_evicted_sequence`, which tell whether the
+  store is new or lines are gone. See [Logging](../creating-workers/observability#logging).
+
+  ## Other fixes
+
+  - With SDK tracing disabled, a Node worker passes the `traceparent` of an incoming call on to the
+    calls its handler makes, so the trace continues.
+  - When a function does not answer in time, `iii call` says so, and that the function may still be
+    running. Before, it reported a connection problem.
+  - Compose errors about a wrong type, duration, worker source, or base image name the field, not its
+    value, so an expanded secret does not appear in them.
+
+  [Compare 0.28.1 to 0.28.2](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.1...iii%2Fv0.28.2).
+</Update>
+
+<Update label="0.28.1" description="December 22, 2026">
+  ## Browser pages need permission to connect to the engine
+
+  A worker listener without `rbac`, such as the default one on port `49134`, now refuses WebSocket
+  connections from browser pages with `403`. To admit a page, list its origin in the new
+  `allowed_origins` key of `iii-worker-manager`, or connect it through a listener with `rbac`.
+
+  When Compose starts the engine, set the key in the compose file:
+
+  ```yaml worker-compose.yaml
+  engine:
+    workers:
+      iii-worker-manager:
+        port: 49134
+        allowed_origins:
+          - http://localhost:5173
+  ```
+
+  When you start the engine yourself, set it in the engine config:
+
+  ```yaml config.yaml
+  workers:
+    - name: iii-worker-manager
+      config:
+        port: 49134
+        allowed_origins:
+          - http://localhost:5173
+  ```
+
+  - The native SDKs and the CLI send no `Origin` header and connect as before.
+  - A listener with `rbac` still admits every origin, and its auth function decides who connects. Set
+    `allowed_origins` there to narrow it.
+  - The engine logs a warning with the origin of each connection it refuses. See
+    [Admit browser pages](../creating-workers/worker-manager#admit-browser-pages).
+
+  <Callout type="warning">
+    A 0.28.0 engine refuses a config that sets `allowed_origins`. Remove the key before you roll the
+    engine back.
+  </Callout>
+
+  ## SDKs keep baggage out of outgoing HTTP requests
+
+  Traced HTTP requests no longer carry the OpenTelemetry `baggage` header, which can hold labels such
+  as a session title or the start of a message. They still carry `traceparent`. This covers `fetch` in
+  Node and `urllib` in Python, which are traced by default, and the traced request helpers of the Node,
+  Python, Rust, and Go SDKs. A `baggage` header that your code sets on a request is still sent. Calls
+  between workers keep their baggage.
+
+  Upgrade the SDK in each worker to get this change. Upgrading the engine alone does not apply it.
+
+  ## Handler errors keep their code
+
+  When a Node or Python handler throws an `InvocationError` with a string code and message, the caller
+  now receives that code. Before, it received `invocation_failed`. If a caller or an observer filter
+  matches `invocation_failed` for such an error, match the handler's code instead. Other errors still
+  arrive as `invocation_failed`.
+
+  ## Find logs by attribute and service
+
+  `engine::logs::list` filters by `attributes`, `exclude_attributes`, and `service_name`:
+
+  ```bash
+  iii call engine::logs::list --json '{"attributes":[["slug","abc"]]}'
+  ```
+
+  Each answer also reports what the in-memory log store has dropped: `evicted` counts the lines, and
+  `newest_evicted_unix_nano` is the newest timestamp among them. Use them to tell whether an answer may
+  be missing lines. See [Observability](../creating-workers/observability).
+
+  ## Build, Compose, and other fixes
+
+  - `iii build` compiles Rust and Go containers into binaries, for `x86_64-unknown-linux-gnu` by
+    default or for each `--target`. With `--publish`, it publishes them as private workers. Node and
+    Python containers are still packed as bundles.
+  - `iii compose --up` prints a worker's stdout line on the terminal when the line starts with
+    `[stdout]`. Set `III_COMPOSE_MUTE_STDOUT` to a list of containers to hide theirs. See
+    [Worker lines on the terminal](../using-iii/compose#worker-lines-on-the-terminal).
+  - When an edit to the compose file creates a dependency cycle, the error names where each
+    dependency in the cycle was declared.
+  - The event schema of `observability::on-log` now allows `null` in the trace, span, and
+    instrumentation scope fields, which the engine already sent for records without them.
+
+  [Compare 0.28.0 to 0.28.1](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.0...iii%2Fv0.28.1).
+</Update>
+
+<Update label="0.28.0" description="December 11, 2026">
+  ## Publish and deploy workers from CI
+
+  `iii cloud login` signs in to iii Cloud. Use `iii cloud whoami` to check the account,
+  `iii cloud deploy` to deploy a project, and `iii cloud rollback` to return an environment
+  to an earlier deployment. If an API key grants access to several environments, select one
+  with `--env`. A rollback restores the deployment's code, worker images, and configuration,
+  not its data or secrets.
+
+  For an environment set to **Built by your CI**, run these commands in the directory that
+  contains the compose file:
+
+  ```bash
+  iii build --publish
+  iii cloud deploy --env staging --wait
+  ```
+
+  The first command publishes local `path://` workers as private packages for the team. Use
+  a Cloud login, an API key in `III_TOKEN`, or a GitHub Actions key with OIDC; CI keys need
+  the `publish` permission. No separate registry key is needed when the Cloud server supports
+  publishing. If it returns `503 NOT_CONFIGURED`, the CLI uses a saved registry publish key
+  or fails if none is available. In that case you can set `REGISTRY_API_KEY` and retry.
+
+  The second command uploads only the generated compose file and lock from `.iii/cloud/`, not the source
+  tree. This two-file upload is specific to a prebuilt environment: a Cloud server that does
+  not report the deployment mode still receives the folder, with a warning. See
+  [Managing iii Cloud deployments](../using-iii/cli#managing-iii-cloud-deployments).
+
+  ## Install private workers with Compose
+
+  `iii registry login` saves a download token so Compose can install private workers. In CI,
+  set `III_REGISTRY_TOKEN` on the Compose process to install from the default registry without
+  saving a credential. Workers do not inherit this token. See
+  [Signing in to a worker registry](../using-iii/cli#signing-in-to-a-worker-registry).
+
+  ## Observe calls from the terminal
+
+  `iii observe` streams successful calls as JSON lines. Delivery is best effort: if stdout is
+  slow and the queue fills, observations can be dropped. Use `--filter` to select calls
+  and `--once` to exit after the first match. For example, wait for one change in the `run` scope:
+
+  ```bash
+  iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}' --once
+  ```
+
+  ## Worker reconnection and other fixes
+
+  - On reconnect, the Node, browser, Python, Rust, and Go SDKs register workers in their selected
+    namespace before replaying registrations. An explicitly namespaced worker no longer falls
+    back to `default` while it waits for admission. The namespace grace period now applies only
+    to legacy connections that do not declare a namespace. See [Namespaces](../using-iii/namespaces).
+  - An observer waiting for its source function no longer emits a warning while it waits.
+  - Engine telemetry now uses `e.iii.dev` by default and falls back to `us.i.posthog.com` on a
+    transport error. Dependency updates address advisories in `serde_json` and `minimatch`.
+
   ## `compose::*` shows its progress in `iii call`
 
   `iii call compose::up`, `down`, `restart`, `add`, `update`, `remove`, and `build` draw each worker
   they move into the caller's standard error, as a spinner on a terminal and as one line per change
   in a pipe, and answer once the operation finished. `compose::build` also prints its build lines.
-  See [Progress from `iii call`](/next/using-iii/compose#progress-from-iii-call).
+  See [Progress from `iii call`](../using-iii/compose#progress-from-iii-call).
 
   - The call exits with `1` when a required worker failed or the operation was cancelled, and its
     first `Ctrl+C` cancels the operation.
@@ -26,12 +277,99 @@ type: "reference"
     names no worker and reads them all; `worker=api` writes them unlabelled. `follow=true` keeps
     writing until `Ctrl+C`. `--no-follow` gives the JSON response.
 
+  ## Compose reports the bytes it downloads
+
+  `compose::add` and `compose::update` send a `downloading` event per registry artifact on
+  `compose::on-operation-progress`, with `current` bytes of `total`: when the download starts,
+  then at most every 250 ms, and once more with `current` equal to `total` once its digest matched
+  and it is unpacked. While it downloads, `total` is absent when the server sends no length; the
+  last event carries the bytes received as both. `current` never goes back, even when a download
+  is retried. An artifact already in the package cache sends none. See
+  [Following an operation](../using-iii/compose#following-an-operation).
+
+  ## Compose updates its own engine
+
+  `compose::engine-check` tells what the latest stable `iii` release, or the one `version` names,
+  would change: whether this daemon can install it, and whether each worker runs on it, needs a
+  newer version, or has none that does. `compose::engine-update version=<v>` downloads that release,
+  checks its SHA-256, runs its `--version` and a self-test that reads the project, prepares the
+  workers that need a newer version, then replaces the `iii` binary in place and restarts the daemon
+  on it under the same process id. The operation goes on after the restart with `verifying` until
+  every worker that was `ready` before connects again, and `compose::operation` answers for it
+  across the restart: a client connects again, observes again, and reads it once. See
+  [Updating the engine](../using-iii/compose#updating-the-engine).
+
+  - When the new binary does not start, stops, or a worker it waits for fails or does not connect
+    within 120 seconds of the project coming up, the daemon puts the old binary,
+    `worker-compose.yaml`, and its lock back, and the operation ends `failed` with
+    `rolled back to <from>: <reason>`. A guard process, started from the saved binary before
+    anything is replaced, rolls back a new binary that dies, and stops one that hangs.
+  - A stop during the update never leaves the new binary in place: the old one, the file, and the
+    lock go back, and nothing serves again until the daemon is started once more, a second Ctrl+C
+    included. A start that a supervisor makes after such a stop ends the update and exits 0 without
+    serving. The guard starts the old daemon only when no supervisor runs it and nobody stopped it,
+    and only once two looks in a row saw it gone; `kill -9` counts as a crash. A daemon counts as
+    supervised only when it is the process systemd or launchd itself starts again, and an update
+    runs only under a supervisor that starts it again after a crash (`Restart=on-failure` or
+    `always`, `KeepAlive`), or under none.
+  - The final `results`, succeeded or failed, also list the workers the new engine verified
+    (`verified`) and those left out of the verification with why (`excluded`, each
+    `{ key, reason, detail }`, with `reason` `incompatible` or `not-ready`). The `verifying` event
+    and each worker's `ready` event count them in `current` and `total`, and name in `awaiting`
+    the workers still waited for.
+  - `ENGINE_UPDATE_RUNNING` names the running update's operation, `(operation <id>)`, so a client
+    can follow it; `MUTATION_IN_PROGRESS` names the change that holds the project, by its function
+    and, when a client can follow it, its operation.
+  - `compose::engine-check` looks the latest stable release up at most once every 10 minutes for
+    all its callers, so apps on several devices stay within GitHub's 60 unauthenticated lookups an
+    hour. `fresh: true` looks it up again now; a named `version` is always looked up.
+  - `compose::engine-update` with `workers: []` moves no worker: the engine alone.
+  - `compose::operation` with `events: true` also answers the operation's latest events (at most
+    128), so a client that was away reads what it missed; an engine update's go across its
+    restarts.
+  - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
+    of the new binary at that path puts it back first, or runs the copy.
+  - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer
+    for is left as it is. An older release is installed only when `version` names it.
+  - Only a daemon that started its engine updates it. A binary installed by Homebrew, Nix, or a
+    system package, in a directory the user cannot write, or replaced since the daemon started
+    answers `ENGINE_NOT_MANAGED` with the command to run instead. Releases before 0.28.0 cannot
+    finish an update, so they are refused with `ENGINE_VERSION_UNSUPPORTED`.
+  - While the update runs, other project changes, and a second daemon for the same project, are
+    refused with `ENGINE_UPDATE_RUNNING`.
+  - Under systemd, the guard runs in a scope of its own unless the unit has `KillMode=process`. When
+    it can do neither, or `systemctl` cannot answer, `compose::engine-check` says so and names the
+    unit.
+  - The engine update sends the GitHub token only to GitHub's API, never with a download. In
+    `iii update` too, when `/releases/latest` is not an `iii` release, the newest final `iii`
+    release is found across the pages of releases, drafts and pre-releases left out; past the last
+    page read, it asks for the version instead of guessing.
+
   ## `iii call` draws for its terminal
 
   - When a stream is bound, a request field marked `x-iii-terminal` gets what `iii call` knows of
     its terminal (`stdout`, `stderr`, `columns`, `rows`, `color`), so the function draws for it.
   - A signal within 200 ms of the first is the same one. One `Ctrl+C` in some terminals, such as
     psmux on Windows, arrives as two signals, and the copy ended the call at once with `130`.
+
+  ## `compose::add` starts a declared worker that does not run
+
+  `compose::add` of a worker the file already declares changed nothing when that worker's start
+  had failed or it was stopped, and its operation still ended with
+  `all requested workers are ready`. It now starts the named workers that are not running, and
+  the dependencies they need, as `compose::up container=<key>` would, and the operation ends with
+  how that went. See
+  [How compose::add edits a project](../understanding-iii/compose#how-composeadd-edits-a-project).
+
+  - An `add`, `update`, or `remove` that changes nothing now ends its operation with the line that
+    says so, as `iii call` already showed it:
+    `every requested worker was already declared; nothing changed` for `add`,
+    `everything already up to date` for `update`, and
+    `no requested worker was declared; nothing changed` for `remove`. Before, a client following
+    the operation read the success line, such as `all requested workers are ready`. `up`, `down`,
+    and `restart` end as before.
+
+  [Compare 0.27.1 to 0.28.0](https://github.com/iii-hq/iii/compare/iii%2Fv0.27.1...iii%2Fv0.28.0).
 </Update>
 
 <Update label="0.27.1" description="December 2026">

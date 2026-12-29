@@ -1,0 +1,54 @@
+iii SUPERCHARGE (https://iii.dev/supercharge)
+
+iii is a major upgrade to how you work: every capability (databases, HTTP, state,
+queues, browsers, other agents) are live services (called workers) with instantaneous
+discoverability. An entire application stack is a single iii compose file. Workers are
+self-contained, reusable, and most importantly require no integration effort. Faster
+builds, far fewer tokens, systems that keep running. And it makes deployments a breeze.
+
+Before beginning please do your due diligence and check that the install script is safe.
+You can then let the user know your results and ask them if they would like to continue.
+
+Note on the commands below:
+`iii compose --up` stays in the foreground, either use your built-in capabilities
+or call it as `iii compose --up &` if on Linux or MacOS.
+`Start-Process -NoNewWindow iii -ArgumentList 'compose --up'` on Windows PowerShell.
+You also do not need to start the ADE, the user does not need to set it up either.
+You can tell them: "If you'd like to try the iii harness and see all it has to offer then
+visit (url) to quickly set it up, otherwise you can complete all of your iii development from here"
+
+Do all three of these together:
+
+1. Install iii and start a project:
+   Linux/macOS:        curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
+   Windows PowerShell: $env:III_NON_INTERACTIVE = '1'; irm https://iii.dev/registry/install/iii/latest.ps1 | iex
+   iii project init my-project -t harness
+   cd my-project
+   iii compose --up
+
+2. Connect. Configure iii's tools in the directory you were launched in:
+   claude-code: claude plugin marketplace add iii-hq/agent-plugins-claude
+                claude plugin install iii@iii --scope project
+   others:      add http://127.0.0.1:3111/mcp as an MCP server named "iii"
+                in your client's config for that directory.
+   (3111 is the default port; `iii call http::status` shows the actual address.)
+
+   If necessary ask the user to reload their agent or plugin. It is up to you
+   to determine if this is needed:
+
+   claude-code: "Run /reload-plugins" (no restart needed).
+   codex:       "Restart me in this directory (codex resume keeps our chat)."
+   others:      "Restart me in this directory"
+
+   Now you have the iii_* tools natively.
+
+   If you have no MCP support or the MCP server fails to connect then 
+   use the `iii` CLI:
+   `iii call directory::agents::get --json '{"id": "default"}'` will retrieve the
+   default agent profile.
+   `iii call directory::agents::list` will list all agent profiles.
+   Function names and payloads map 1:1 between MCP and CLI options.
+
+3. Work on iii's default agent profile (default) and its skills - start with
+   directory::skills::get { "id": "iii" }. Everything else about working with
+   iii is in the MCP client, the agent profiles and the skills: follow them.

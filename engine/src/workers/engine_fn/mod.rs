@@ -779,7 +779,7 @@ impl EngineFunctionsWorker {
             worker_summaries.push(WorkerSummary {
                 name: Some(runtime_worker.name.clone()),
                 description: runtime_worker.description.clone(),
-                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                version: Some(crate::version::current().to_string()),
                 id: runtime_worker.id.clone(),
                 // In-process workers never declare a namespace; they always
                 // register into the default one.
@@ -909,7 +909,7 @@ impl EngineFunctionsWorker {
         WorkerDetailEnvelope {
             name: Some(w.name.clone()),
             description: w.description.clone(),
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(crate::version::current().to_string()),
             id: w.id.clone(),
             namespace,
             runtime: Some("engine".to_string()),
@@ -1501,51 +1501,66 @@ impl EngineFunctionsWorker {
             });
         }
 
+        // A connection announces itself. An observer's activation carries what
+        // the observed call held, so it speaks for no connection.
+        if crate::observer::InvocationCtx::current().is_some_and(|ctx| ctx.activation.is_some()) {
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                "an observer cannot announce a worker",
+            ));
+        }
+
         let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
+        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
+
+        // The engine checks this where the call arrives and closes the
+        // connection. Checked here too, for every other way to this function,
+        // and before the call has any effect.
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(session) = &worker.session
+            && !session.may_declare(&declared)
+        {
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                format!("namespace '{declared}' not allowed for this session"),
+            ));
+        }
 
         // From here this call fixes the namespace: the grace timer must not
         // drain into `default` (or race the claim below) meanwhile. Cancelled
         // before the namespace is read, so a timer that won first is seen.
-        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+        if let Some(uuid) = uuid {
             self.engine.cancel_namespace_grace_timer(&uuid);
         }
 
-        // The grace timer fixes a connection to `default` when no
-        // `workers::register` arrives in time. If it already fired, the buffered
-        // functions have drained into that fixed namespace — so a *late*
-        // `workers::register` declaring a different namespace cannot be honored
-        // without splitting state (functions in one namespace, lease + metadata
-        // in another). Bind the lease, metadata, and drain to the namespace the
-        // connection was actually fixed to, and warn on a mismatch. While the
-        // namespace is still `Pending` (the normal, in-time case) this is `None`
-        // and the declared namespace is used verbatim.
-        let already_fixed = uuid::Uuid::parse_str(&worker_id)
-            .ok()
-            .and_then(|uuid| self.engine.already_fixed_namespace(&uuid));
-        let namespace_was_fixed = already_fixed.is_some();
-        let namespace = match already_fixed {
-            Some(fixed) if fixed != declared => {
-                tracing::warn!(
-                    worker_id = %worker_id,
-                    declared = %declared,
-                    fixed = %fixed,
-                    "late engine::workers::register: connection namespace already fixed (grace timer); \
-                     honoring the fixed namespace so lease, metadata, and functions stay in one namespace"
-                );
-                fixed
-            }
-            Some(fixed) => fixed,
-            None => declared,
-        };
-        // Keep the stored metadata's namespace consistent with the lease above.
+        let fixed = uuid.and_then(|id| self.engine.already_fixed_namespace(&id));
+        let namespace_was_fixed = fixed.is_some();
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(expected) = worker.handshake_namespace.as_deref().or(fixed.as_deref())
+            && expected != declared
+        {
+            // Never move live functions between namespaces or acknowledge the
+            // wrong one. Eviction runs normal cleanup even if the peer stays up.
+            tracing::warn!(%worker_id, %declared, %expected, "worker namespace mismatch; closing connection");
+            self.engine.abort_namespace_resolution(&worker);
+            worker.end_session();
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::INVALID_NAMESPACE,
+                format!(
+                    "declared namespace '{declared}' does not match connection namespace '{expected}'"
+                ),
+            ));
+        }
+        let namespace = declared;
         input.namespace = Some(namespace.clone());
 
         // One live worker name per namespace. Sanitize the name the same way
         // `register_worker_metadata` will store it, so the lease key matches what
         // `cleanup_worker` later releases. A worker that sends no usable name
         // cannot collide, so it skips the claim. A CLI command's marked name
-        // (`iii-cli:call`) is shared by every invocation of that command and
-        // names no worker, so concurrent invocations skip the claim too.
+        // (`iii-cli:call`, `iii-cli:observe`) is shared by every invocation of
+        // that command and names no worker, so concurrent invocations skip the
+        // claim too.
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
         // A lease a `Reattach` moved to this connection goes, before the claim
         // (which may wait), unless it is the one this register claims: the
@@ -2251,13 +2266,108 @@ mod tests {
         );
     }
 
-    /// A *late* `engine::workers::register` — arriving after the grace timer
-    /// already fixed the connection to `default` and drained its buffered
-    /// functions there — must not split state. The declared namespace is ignored
-    /// in favor of the already-fixed one, so functions, the name lease, and the
-    /// stored metadata namespace all stay in `default`.
+    /// A connection scoped to `orders`, with one function waiting for its
+    /// namespace.
+    async fn scoped_connection(
+        engine: &Arc<Engine>,
+    ) -> crate::worker_connections::WorkerConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let session = Session {
+            engine: engine.clone(),
+            config: Arc::new(crate::workers::worker::WorkerManagerConfig::default()),
+            ip_address: "127.0.0.1".to_string(),
+            session_id: uuid::Uuid::new_v4(),
+            namespaces: HashMap::from([("orders".to_string(), vec!["*".to_string()])]),
+            allowed_functions: vec![],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: serde_json::json!({}),
+            function_registration_prefix: None,
+        };
+        let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
+        engine.worker_registry.register_worker(worker.clone());
+        engine.begin_namespace_resolution(&worker);
+        engine
+            .router_msg(
+                &worker,
+                &crate::protocol::Message::RegisterFunction {
+                    id: "orders::create".to_string(),
+                    description: None,
+                    request_format: None,
+                    response_format: None,
+                    metadata: None,
+                    invocation: None,
+                    args_format: None,
+                    private: false,
+                    observable: true,
+                    observe: None,
+                },
+            )
+            .await
+            .expect("buffer register");
+        worker
+    }
+
+    /// Whatever brings the announce here, a scoped connection gets no
+    /// namespace outside its scope, and can still declare its own.
+    #[tokio::test]
+    async fn register_worker_refuses_a_namespace_outside_the_sessions_scope() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine).await;
+
+        for namespace in [None, Some("billing".to_string())] {
+            let result = module
+                .register_worker(register_worker_input_with_namespace(
+                    &worker.id.to_string(),
+                    namespace,
+                ))
+                .await;
+            let FunctionResult::Failure(error) = result else {
+                panic!("a namespace outside the scope was accepted");
+            };
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        }
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        module
+            .register_worker(register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some("orders".to_string()),
+            ))
+            .await;
+        assert!(engine.functions.get("orders", "orders::create").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_observer_activation_announces_no_worker() {
+        use crate::observer::InvocationCtx;
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine).await;
+
+        let ctx = InvocationCtx::activation(
+            crate::protocol::Caller::default(),
+            1,
+            crate::protocol::Activation {
+                observer_id: "obs".to_string(),
+                activation_id: Some("act".to_string()),
+            },
+        );
+        let announce = module.register_worker(register_worker_input_with_namespace(
+            &worker.id.to_string(),
+            Some("orders".to_string()),
+        ));
+        let result = InvocationCtx::scope(Arc::new(ctx), announce).await;
+        let FunctionResult::Failure(error) = result else {
+            panic!("an activation announced a worker");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+    }
+
+    /// A legacy connection that already published functions in `default` must
+    /// reconnect instead of continuing to serve in the wrong namespace.
     #[tokio::test(start_paused = true)]
-    async fn late_register_worker_honors_the_grace_fixed_namespace() {
+    async fn late_conflicting_announcement_ends_the_connection() {
         let (engine, module) = setup_engine_and_module();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let worker = crate::worker_connections::WorkerConnection::new(tx);
@@ -2306,30 +2416,19 @@ mod tests {
             Some("orders".to_string()),
         );
         input.name = Some("state".to_string());
-        module.register_worker(input).await;
-
-        // No split: the stored metadata namespace is the grace-fixed `default`,
-        // not the late-declared `orders`.
-        assert_eq!(
-            engine.worker_registry.get_namespace(&worker_uuid),
-            crate::protocol::DEFAULT_NAMESPACE,
-            "metadata namespace must follow the grace-fixed namespace, not the late declaration"
-        );
-
-        // The name lease sits in `default`, never in `orders`: a fresh worker can
-        // still claim `state` in `orders`, but not in `default`.
-        let other = uuid::Uuid::new_v4();
         assert!(
-            engine.claim_worker_name("orders", other, "state").is_ok(),
-            "no lease should have leaked into the declared `orders` namespace"
+            matches!(module.register_worker(input).await, FunctionResult::Failure(error) if error.code == crate::protocol::INVALID_NAMESPACE)
         );
-        let other2 = uuid::Uuid::new_v4();
-        assert!(
-            engine
-                .claim_worker_name(crate::protocol::DEFAULT_NAMESPACE, other2, "state")
-                .is_err(),
-            "the name must be leased in the grace-fixed `default` namespace"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), worker.evict.notified())
+            .await
+            .expect("connection evicted");
+        for ns in ["orders", crate::protocol::DEFAULT_NAMESPACE] {
+            assert!(
+                engine
+                    .claim_worker_name(ns, uuid::Uuid::new_v4(), "state")
+                    .is_ok()
+            );
+        }
     }
 
     /// A worker that sends `engine::workers::register` with no namespace

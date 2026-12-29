@@ -44,7 +44,8 @@ Next writes every page as `<route>.html`. `scripts/finalize-dist.ts` then moves 
 (`infra/terraform/website/cloudfront_functions/redirects.js`) serves those two prefixes as directory sites with
 trailing-slash canonical URLs. Top-level pages stay `manifesto.html`, `privacy-policy.html`: the deploy syncs the
 `/<page>` → `/<page>.html` map into a CloudFront KeyValueStore from `scripts/routes-kvs.ts`. Adding a page is a
-content-only change. Do not change these shapes; they are the site's canonical URLs.
+content-only change. A plain-text file in `public/` gets an extensionless URL only when it is listed in
+`TEXT_ROUTES` there: `/supercharge` serves `public/supercharge.txt` as text/plain. Do not change these shapes; they are the site's canonical URLs.
 
 `scripts/generate-llms-agents.ts` reads the homepage copy from the built `dist/index.html`: the hero `<h1>` and its
 paragraph, each section's head (eyebrow, `<h2>`, lede), the FAQ from the page's FAQPage JSON-LD, and the footer.
@@ -70,6 +71,10 @@ Optional SEO fields: `seoTitle` replaces the `<title>` and share-card title when
 heading (the heading stays `title`); `faq` is a list of `{ q, a }` entries emitted as FAQPage JSON-LD next to the
 BlogPosting entry, so keep the answers plain text and in sync with the section they summarise.
 
+`titleLines` sets where the heading on the page breaks, for a title that balanced wrapping splits mid-phrase. It is a
+list of strings that joins with spaces into exactly `title` (otherwise it is ignored), and only the on-page heading
+uses it; `<title>`, RSS, `llms.txt` and the `.md` export keep the plain `title`.
+
 Images: put the files in `public/blog/<slug>/` and reference them as `../../assets/blog/<slug>/<file>` in the
 markdown (the historical path, rewritten at render time and in the `.md` export).
 
@@ -81,7 +86,7 @@ Blocks a post can opt into, all plain HTML around ordinary markdown (blank lines
 pick); and `<div class="compare">` around a GFM table to render it as a matrix, with the last column (iii, by
 convention) emphasized and its header shown as the iii logo. `data-highlight` on a `.facts` div or a `<figure>` gives
 it the same neutral-800 frame as the highlighted verdict card, whose name is also shown as the logo alone. Long-form
-pages are black and white only: no accent colour, no glow, and code blocks render in greys. `####`
+pages are black and white only (no accent colour, no glow); code blocks use the site's Vesper theme. `####`
 headings are label-style (small caps) and stay out of the contents list. See
 `content/blog/opencode-vs-claude-code-vs-iii.md`.
 

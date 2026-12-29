@@ -1,6 +1,7 @@
 """III SDK implementation for WebSocket communication with the III Engine."""
 
 import asyncio
+import base64
 import concurrent.futures
 import contextvars
 import copy
@@ -230,7 +231,16 @@ def _in_activation() -> bool:
 
 
 def _handler_error_body(error: BaseException) -> dict[str, Any]:
-    """The error a handler's failure becomes, the same on the local and the remote path."""
+    """The error a handler's failure becomes, the same on the local and the remote path:
+    an :class:`InvocationError` (raised by the handler, or a call it made that
+    failed, re-raised) keeps its code, message and stacktrace; anything else is
+    ``invocation_failed``. The Go and Rust SDKs do the same. A code or message
+    that is not a string is not kept: the engine could not decode the answer."""
+    if isinstance(error, InvocationError) and isinstance(error.code, str) and isinstance(error.message, str):
+        body: dict[str, Any] = {"code": error.code, "message": error.message}
+        if isinstance(error.stacktrace, str):
+            body["stacktrace"] = error.stacktrace
+        return body
     return {
         "code": "invocation_failed",
         "message": str(error),
@@ -240,15 +250,10 @@ def _handler_error_body(error: BaseException) -> dict[str, Any]:
 
 def _answer_error_body(error: BaseException) -> dict[str, Any]:
     """The error a call answers with when its ``on_observation_deliver`` raised:
-    an :class:`ObserveRejection` or :class:`InvocationError` keeps its code,
-    anything else is ``invocation_failed``."""
+    an :class:`ObserveRejection` keeps its code and message, anything else is a
+    handler failure (:func:`_handler_error_body`)."""
     if isinstance(error, ObserveRejection):
         return {"code": error.code, "message": error.message}
-    if isinstance(error, InvocationError):
-        body: dict[str, Any] = {"code": error.code, "message": error.message}
-        if error.stacktrace is not None:
-            body["stacktrace"] = error.stacktrace
-        return body
     return _handler_error_body(error)
 
 
@@ -268,6 +273,50 @@ def _routed_matched(delivery: Delivery | None, active: ActiveSet, hook: DeliverH
 class _SpanOutcome:
     result: Any = None
     traceparent: str | None = None
+
+
+def _trace_payloads_enabled() -> bool:
+    """Whether the process records calls' payloads at all
+    (``III_DISABLE_TRACE_PAYLOADS`` is neither ``1`` nor ``true``)."""
+    return os.environ.get("III_DISABLE_TRACE_PAYLOADS", "").lower() not in ("1", "true")
+
+
+def _never_record(data: Any) -> bool:
+    """The rule of ``trace_payloads=False``: no call's payloads."""
+    return False
+
+
+def _records_payloads(
+    span_recording: bool,
+    process_enabled: bool,
+    rule: Callable[[Any], bool] | None,
+    data: Any,
+) -> bool:
+    """Whether a call's payloads are recorded: only on a recording span, only
+    while the process records payloads at all, and then as the function's
+    ``rule`` says for its input (``True`` without one). The rule runs only
+    when the first two hold, and only ``True`` admits: a rule that raises
+    (``SystemExit`` and ``KeyboardInterrupt`` included, as a handler's are
+    contained), or returns anything else (an awaitable included), counts as
+    ``False``."""
+    if not (span_recording and process_enabled):
+        return False
+    if rule is None:
+        return True
+    try:
+        admitted = rule(data)
+        if inspect.iscoroutine(admitted):
+            # An async predicate's answer is not known here: record nothing,
+            # and close the coroutine so it is not reported as never awaited.
+            admitted.close()
+    except BaseException as error:
+        # Only the type: the error's message and traceback can quote the input.
+        log.debug(
+            "A trace_payloads predicate raised %s: the call's payloads are not recorded",
+            type(error).__name__,
+        )
+        return False
+    return admitted is True
 
 
 #: sdk.md §3: a local call nested deeper than this goes through the engine.
@@ -724,8 +773,7 @@ class III:
         # Streams received by this worker open their sockets on this loop.
         self._stream_binding = _streams._Binding(address, self._options.headers, self._loop)
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=False)
-        self._thread.start()
-        self._loop.call_soon_threadsafe(self._reporter.start)
+        self._loop.call_soon(self._reporter.start)
 
         # Lets `iii ps` find this worker however it was started.
         self._remove_process_marker = announce_process(
@@ -735,7 +783,11 @@ class III:
 
         # Auto-connect (non-blocking, matches Node.js constructor behavior)
         self._connected_event = threading.Event()
-        self._schedule_on_loop(self.connect_async())
+        # Own the initial attempt before the loop starts: it can hold a socket
+        # that shutdown cannot yet find in _ws.
+        self._initial_connect_task = self._loop.create_task(self.connect_async())
+        self._initial_connect_task.add_done_callback(self._background_done)
+        self._thread.start()
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
@@ -840,11 +892,14 @@ class III:
             >>> # ... do work ...
             >>> await worker.shutdown_async()
         """
+        await self._on_sdk_loop(self._shutdown_on_loop())
+
+    async def _shutdown_on_loop(self) -> None:
         self._running = False
         self._remove_process_marker()
 
-        for task in [self._reconnect_task, self._receiver_task]:
-            if task:
+        for task in (self._initial_connect_task, self._reconnect_task, self._receiver_task):
+            if task and not task.done():
                 task.cancel()
                 try:
                     await task
@@ -893,14 +948,39 @@ class III:
         ws: ClientConnection | None = None
         try:
             log.debug(f"Connecting to {self._address}")
+            metadata = self._get_worker_metadata()
+            reserved = "x-iii-worker-namespace"
+            headers = {
+                key: value
+                for key, value in (resolve_headers(self._options.headers) or {}).items()
+                if key.lower() != reserved
+            }
+            if (namespace := metadata["namespace"]) is not None:
+                headers[reserved] = base64.urlsafe_b64encode(namespace.encode("utf-8")).decode("ascii").rstrip("=")
             ws = await websockets.connect(
                 self._address,
-                additional_headers=resolve_headers(self._options.headers),
+                additional_headers=headers or None,
                 max_size=_MAX_JSON_MESSAGE_BYTES,
             )
-            self._ws = ws
             log.info(f"Connected to {self._address}")
-            await self._on_connected()
+            try:
+                await self._on_connected(ws, metadata)
+            except (websockets.ConnectionClosed, OSError):
+                # Setup writes precede the receiver. A closed transport may
+                # still have the engine's final rejection buffered for recv().
+                if self._ws is ws:
+                    self._ws = None
+                await self._recover_setup_rejection(ws)
+                raise
+        except asyncio.CancelledError:
+            # Shutdown closes the published connection. Before publication only
+            # this attempt owns the socket, including while its writes are blocked.
+            if ws is not None and self._ws is not ws:
+                try:
+                    await ws.close()
+                except Exception as close_error:
+                    log.debug(f"Closing the cancelled socket raised: {close_error!r}")
+            raise
         except Exception as e:
             # Catch everything: a connect-time failure must never kill the
             # reconnect loop. Enumerating exception types here has failed
@@ -913,13 +993,14 @@ class III:
             # a zombie with zero retries. CancelledError is BaseException,
             # so shutdown cancellation still propagates.
             log.warning(f"Connection failed: {type(e).__name__}: {e}")
-            if ws is not None and self._ws is ws:
+            if ws is not None:
                 # The socket failed after the handshake, before the receive
                 # loop started (e.g. a proxy reload closed it while the
                 # registrations were replayed). Keeping it in `_ws` would end
                 # the reconnect loop (`while not self._ws`) with no receiver:
                 # the same zombie as iii-hq/iii#2180.
-                self._ws = None
+                if self._ws is ws:
+                    self._ws = None
                 if self._fatal_error is None:
                     self._set_connection_state("disconnected")
                 try:
@@ -928,6 +1009,26 @@ class III:
                     log.debug(f"Closing the failed socket raised: {close_error!r}")
             if self._running:
                 self._schedule_reconnect()
+
+    async def _recover_setup_rejection(self, ws: ClientConnection) -> None:
+        # Inspect only the failed socket, never dispatch frames or wait for a
+        # hello on healthy connections. Bound both wait time and buffered work.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.1
+        try:
+            for _ in range(16):
+                raw = await asyncio.wait_for(ws.recv(), deadline - loop.time())
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(data, dict) and data.get("type") == MessageType.REGISTRATION_REJECTED.value:
+                    if data.get("code") not in _FUNCTION_REJECTIONS or not data.get("function_id"):
+                        self._handle_registration_rejected(data)
+                        return
+
+        except Exception as error:
+            log.debug("No terminal registration rejection recovered: %r", error)
 
     def _schedule_reconnect(self) -> None:
         if not self._reconnect_task or self._reconnect_task.done():
@@ -962,12 +1063,11 @@ class III:
             self._reconnect_attempt += 1
             await self._do_connect()
 
-    async def _on_connected(self) -> None:
+    async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
         # The engine answers the observes of this connection only.
         self._observe_sent.clear()
-        self._set_connection_state("connected")
         # Reconnect: present the previous engine-assigned identity BEFORE the
         # registration replay so the engine retires the old connection and the
         # replay lands on a clean slate instead of racing its cleanup. The
@@ -979,7 +1079,11 @@ class III:
             }
             if self._reattach_token:
                 reattach["reattach_token"] = self._reattach_token
-            await self._send(reattach)
+            await self._send_json(ws, self._prepare_json(reattach))
+        # Until the identity is on the wire, concurrent application sends must
+        # queue instead of overtaking it on this socket.
+        await self._register_worker_metadata(ws, metadata)
+        self._ws = ws
         # Re-register (snapshot to avoid mutation from caller thread). A
         # function that needs observe.v2 waits for this connection's
         # `WorkerRegistered` (_on_engine_features).
@@ -1016,10 +1120,8 @@ class III:
                     if pending_call and not pending_call.future.done():
                         pending_call.future.set_exception(error)
 
-        # Register worker metadata
-        self._register_worker_metadata()
-
         self._receiver_task = asyncio.create_task(self._receive_loop())
+        self._set_connection_state("connected")
         # Reset the backoff only once setup succeeded: a failure inside
         # _on_connected counts as an attempt (and against max_retries). A
         # connection that closes after setup restarts the backoff, as in the
@@ -1342,8 +1444,9 @@ class III:
         # Stop first so the receive loop's ConnectionClosed handler (and any
         # pending reconnect loop) sees `_running is False` and gives up.
         self._running = False
-        if self._reconnect_task and not self._reconnect_task.done():
-            self._reconnect_task.cancel()
+        reconnect = self._reconnect_task
+        if reconnect and reconnect is not asyncio.current_task() and not reconnect.done():
+            reconnect.cancel()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
         for invocation_id, pending in list(self._pending.items()):
@@ -1812,11 +1915,18 @@ class III:
 
     @contextmanager
     def _execute_span(
-        self, function_id: str, data: Any, traceparent: str | None, baggage: str | None
+        self,
+        function_id: str,
+        data: Any,
+        traceparent: str | None,
+        baggage: str | None,
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> Iterator[_SpanOutcome]:
         """The ``execute <fn>`` span around a handler, remote or local. The
         body sets ``outcome.result``; a raised exception is recorded and comes
-        out as :class:`_TraceContextError` (its cause is the handler's error)."""
+        out as :class:`_TraceContextError` (its cause is the handler's error).
+        The call's input and output are recorded on the span unless the
+        process or the function's ``trace_payloads`` rule says no."""
         from opentelemetry import context as otel_context
         from opentelemetry import propagate, trace
 
@@ -1832,10 +1942,6 @@ class III:
 
         from iii_helpers.observability import redact_and_truncate, resolve_max_bytes_from_env
 
-        trace_payloads = os.environ.get("III_DISABLE_TRACE_PAYLOADS", "").lower() not in (
-            "1",
-            "true",
-        )
         payload_max_bytes = resolve_max_bytes_from_env()
 
         # INTERNAL and named `execute` (not `call`): the engine already emits
@@ -1848,7 +1954,8 @@ class III:
             context=parent_ctx,
             kind=trace.SpanKind.INTERNAL,
         ) as span:
-            if trace_payloads and span.is_recording():
+            records = _records_payloads(span.is_recording(), _trace_payloads_enabled(), trace_payloads, data)
+            if records:
                 input_json, input_truncated = redact_and_truncate(data, payload_max_bytes)
                 span.add_event(
                     "iii.invocation.input",
@@ -1861,7 +1968,7 @@ class III:
             try:
                 yield outcome
             except Exception as e:
-                if trace_payloads and span.is_recording():
+                if records:
                     err_json, err_truncated = redact_and_truncate(
                         {"error": str(e)}, payload_max_bytes
                     )
@@ -1877,7 +1984,7 @@ class III:
                 span.set_status(trace.StatusCode.ERROR, str(e))
                 response_traceparent = self._inject_traceparent()
                 raise _TraceContextError(response_traceparent) from e
-            if trace_payloads and span.is_recording():
+            if records:
                 out_json, out_truncated = redact_and_truncate(outcome.result, payload_max_bytes)
                 span.add_event(
                     "iii.invocation.output",
@@ -1898,8 +2005,9 @@ class III:
         traceparent: str | None,
         baggage: str | None,
         metadata: dict[str, Any] | None = None,
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> tuple[Any, str | None]:
-        with self._execute_span(function_id, data, traceparent, baggage) as outcome:
+        with self._execute_span(function_id, data, traceparent, baggage, trace_payloads) as outcome:
             try:
                 outcome.result = await handler(data, metadata)
             except BaseException as error:
@@ -2032,18 +2140,16 @@ class III:
                     InvocationResultMessage(
                         invocation_id=invocation_id,
                         function_id=path,
-                        error={
-                            "code": "invocation_failed",
-                            "message": str(e),
-                            "stacktrace": traceback.format_exc(),
-                        },
+                        error=_handler_error_body(e),
                     )
                 )
             return
 
         if not invocation_id:
             task = asyncio.create_task(
-                self._invoke_unanswered(path, func.handler, resolved_data, traceparent, baggage, metadata, tracked)
+                self._invoke_unanswered(
+                    path, func.handler, resolved_data, traceparent, baggage, metadata, tracked, func.trace_payloads
+                )
             )
             task.add_done_callback(self._log_task_exception)
             return
@@ -2082,6 +2188,7 @@ class III:
                 traceparent,
                 baggage,
                 metadata,
+                func.trace_payloads,
             )
             try:
                 plan = await self._plan_result(result)
@@ -2116,11 +2223,7 @@ class III:
                 InvocationResultMessage(
                     invocation_id=invocation_id,
                     function_id=path,
-                    error={
-                        "code": "invocation_failed",
-                        "message": str(original),
-                        "stacktrace": traceback.format_exc(),
-                    },
+                    error=_handler_error_body(cast(BaseException, original)),
                     traceparent=te.traceparent,
                 )
             )
@@ -2131,11 +2234,7 @@ class III:
                 InvocationResultMessage(
                     invocation_id=invocation_id,
                     function_id=path,
-                    error={
-                        "code": "invocation_failed",
-                        "message": str(e),
-                        "stacktrace": traceback.format_exc(),
-                    },
+                    error=_handler_error_body(e),
                 )
             )
 
@@ -2148,10 +2247,13 @@ class III:
         baggage: str | None,
         metadata: dict[str, Any] | None,
         tracked: list[InputStream | OutputStream],
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> None:
         """An invocation nobody waits for (no ``invocation_id``): the handler, then the guard of its streams."""
         try:
-            result, _ = await self._invoke_with_otel_context(path, handler, data, traceparent, baggage, metadata)
+            result, _ = await self._invoke_with_otel_context(
+                path, handler, data, traceparent, baggage, metadata, trace_payloads
+            )
         except BaseException as error:
             _streams.guard(tracked, False, None, _streams._reason(original_error(error, (_TraceContextError,))))
             raise
@@ -2189,7 +2291,7 @@ class III:
         answer: InvocationResultMessage
         plan: _streams.Outbound | None = None
         try:
-            with self._execute_span(path, resolved_data, traceparent, baggage) as outcome:
+            with self._execute_span(path, resolved_data, traceparent, baggage, func.trace_payloads) as outcome:
                 output: Any = None
                 handler_error: BaseException | None = None
                 try:
@@ -2359,6 +2461,7 @@ class III:
         private: bool = False,
         observable: bool = True,
         local_dispatch: bool = True,
+        trace_payloads: bool | Callable[[Any], bool] = True,
     ) -> FunctionRef:
         """Register a function with the engine.
 
@@ -2431,6 +2534,32 @@ class III:
                 blocks for long should be async, or set ``False`` so its calls
                 go through the engine (also for a handler that relies on
                 engine-side effects).
+            trace_payloads: ``False``: no call's input or output is recorded
+                on the function's own ``execute`` span (the
+                ``iii.invocation.input`` and ``iii.invocation.output``
+                events), for a function whose payloads are a person's own
+                data. Default ``True``, unless the process sets
+                ``III_DISABLE_TRACE_PAYLOADS``, which turns them off for every
+                function; ``True`` does not override it. A callable decides
+                per call: it gets the input the handler gets, runs before the
+                input is recorded and before the handler runs, and only while
+                payloads are recorded at all (a recording span, without
+                ``III_DISABLE_TRACE_PAYLOADS``); the output follows the same
+                decision. Only ``True`` admits a call: a callable that raises
+                (``SystemExit`` and ``KeyboardInterrupt`` included) or returns
+                anything else records nothing (the call runs as usual). It
+                must be synchronous: an ``async`` callable is refused. Admit
+                what is known to be safe rather than exclude what is not, keep
+                it cheap, with no I/O (it runs on the dispatch path of every
+                recorded call), and leave its input unchanged: it is the
+                object the handler gets. Only this function's span: an
+                observer that captures the call, and a caller that passes the
+                result on, record what they receive under their own settings.
+                The span itself, its status and a failed call's ``exception``
+                event are still recorded, and an error's message can quote the
+                input. It stays on this worker (the engine never sees it), and
+                has no effect on an ``HttpInvocationConfig`` function, which
+                runs no handler here.
 
         A function that declares ``args_format``, ``private`` or
         ``observable=False``, or has an ``on_observation_match`` or an
@@ -2445,7 +2574,9 @@ class III:
         Raises:
             TypeError: If ``function_id`` is not a string, if
                 ``handler_or_invocation`` is not callable or
-                ``HttpInvocationConfig``, or if ``args_format`` is not JSON.
+                ``HttpInvocationConfig``, if ``args_format`` is not JSON, or
+                if ``trace_payloads`` is neither a bool nor a synchronous
+                callable.
             ValueError: If ``function_id`` is empty or already registered.
 
         Examples:
@@ -2466,6 +2597,11 @@ class III:
             >>> on_tick = worker.register_function(
             ...     "cron::on-tick", lambda tick: tick, args_format=CronArgs, private=True
             ... )
+
+            >>> notes = worker.register_function("notes::read", read_note, trace_payloads=False)
+            >>> query = worker.register_function(
+            ...     "store::query", run_query, trace_payloads=lambda data: data.get("db") == "public"
+            ... )
         """
         if not isinstance(function_id, str):
             raise TypeError(
@@ -2475,6 +2611,16 @@ class III:
             raise ValueError("id is required")
         if function_id in self._functions:
             raise ValueError(f"function id '{function_id}' already registered")
+        if not isinstance(trace_payloads, bool) and not callable(trace_payloads):
+            raise TypeError(
+                f"trace_payloads must be bool or callable, got {type(trace_payloads).__name__}"
+            )
+        if not isinstance(trace_payloads, bool) and is_async_callable(trace_payloads):
+            raise TypeError("trace_payloads must be a synchronous callable, got an async one")
+        # Kept here, never sent: `None` records every call's payloads.
+        trace_payloads_rule: Callable[[Any], bool] | None = (
+            None if trace_payloads is True else _never_record if trace_payloads is False else trace_payloads
+        )
 
         resolved_args_format = (
             snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None
@@ -2494,8 +2640,8 @@ class III:
             response_format=response_format,
         )
         # Only what the engine reads travels: the defaults (`private: false`,
-        # `observable: true`) are left out, and hooks and `local_dispatch`
-        # stay in this SDK.
+        # `observable: true`) are left out, and hooks, `local_dispatch` and
+        # `trace_payloads` stay in this SDK.
         msg = RegisterFunctionMessage(
             id=func.id,
             invocation=handler_or_invocation if isinstance(handler_or_invocation, HttpInvocationConfig) else None,
@@ -2558,6 +2704,7 @@ class III:
                 observe=observe_state,
                 call_sync=None if is_async else _call_handler,
                 needs_v2=needs_v2,
+                trace_payloads=trace_payloads_rule,
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data
@@ -2917,10 +3064,11 @@ class III:
         matched calls reach the engine. ``dispatch="remote"`` (or
         ``action=Enqueue``) always goes through the engine. Whatever a local
         handler raises, ``BaseException``s such as ``KeyboardInterrupt`` and
-        ``SystemExit`` included, reaches the caller as
-        ``InvocationError("invocation_failed")`` with the original as its
-        ``__cause__`` (for a ``Void`` call nothing reaches the caller: the
-        error is logged).
+        ``SystemExit`` included, reaches the caller as an
+        :class:`InvocationError` with the original as its ``__cause__``: an
+        ``InvocationError`` the handler raised with a string code and message
+        keeps its code, anything else is ``invocation_failed`` (for a ``Void``
+        call nothing reaches the caller: the error is logged).
 
         ``metadata`` is any JSON value; the handler receives it beside the
         payload, and ``None`` is no metadata.
@@ -3424,7 +3572,10 @@ class III:
         """The error a failed local call raises: the remote path's shape."""
         body = _handler_error_body(error)
         failure = InvocationError(
-            code=body["code"], message=body["message"], function_id=call.function_id, stacktrace=body["stacktrace"]
+            code=body["code"],
+            message=body["message"],
+            function_id=call.function_id,
+            stacktrace=body.get("stacktrace"),
         )
         failure.__cause__ = error
         return failure
@@ -3432,8 +3583,8 @@ class III:
     def _local_answer_error(
         self, call: _Request, error: BaseException, handler_error: BaseException | None
     ) -> InvocationError:
-        """The error a local call raises: the handler's as ``invocation_failed``;
-        a deliver hook's with the code of its ``ObserveRejection`` or
+        """The error a local call raises: the handler's as :func:`_handler_error_body`
+        reports it; a deliver hook's with the code of its ``ObserveRejection`` or
         ``InvocationError``."""
         if error is handler_error or not isinstance(error, (ObserveRejection, InvocationError)):
             return self._local_error(call, error)
@@ -3467,7 +3618,7 @@ class III:
         handler = cast(Callable[..., Awaitable[Any]], fn.handler)
         handler_error: BaseException | None = None
         try:
-            with self._execute_span(call.function_id, local.input, None, None) as outcome:
+            with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
                 output: Any = None
                 try:
                     # Raw sources (async generators, files) in the result as InputStreams.
@@ -3672,7 +3823,7 @@ class III:
             set_context(local.ctx)
             handler_error: BaseException | None = None
             try:
-                with self._execute_span(call.function_id, local.input, None, None) as outcome:
+                with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
                     output: Any = None
                     try:
                         output = _streams.hand_back(
@@ -3963,15 +4114,15 @@ class III:
             metadata["description"] = self._options.worker_description
         return metadata
 
-    def _register_worker_metadata(self) -> None:
+    async def _register_worker_metadata(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         msg = InvokeFunctionMessage(
             function_id="engine::workers::register",
-            data=self._get_worker_metadata(),
+            data=metadata,
             traceparent=self._inject_traceparent(),
             baggage=self._inject_baggage(),
             action=CallActionVoid(),
         )
-        asyncio.run_coroutine_threadsafe(self._send(msg), self._loop)
+        await self._send_json(ws, self._prepare_json(msg))
 
     def _helpers_create_stream(self, stream_name: str, stream: IStream[Any]) -> None:
         """Internal shim backing :func:`iii.helpers.create_stream`.

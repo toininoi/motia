@@ -5,13 +5,16 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      # The docs site is built from docs/ (MDX pages, docs.json nav and
+      # redirects), so a docs edit or a release's version rotation deploys.
+      - 'docs/**'
       - 'tech-specs/**'
       - 'infra/terraform/website/**'
       - '.github/workflows/deploy-website.yml'
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref to deploy (default: current default branch)'
+        description: 'Commit of main to deploy, for example to roll back (default: the latest)'
         required: false
         type: string
 
@@ -34,9 +37,24 @@ jobs:
       AWS_REGION: us-east-1
 
     steps:
+      # The environment admits only runs from main, but inputs.ref could name any
+      # branch, and its build would run here with the deploy role in reach.
+      - name: Check that the commit is on main
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$sha" --jq .status)
+          case "$status" in
+            identical | behind) echo "sha=$sha" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$sha is not on main ($status)"; exit 1 ;;
+          esac
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ steps.commit.outputs.sha }}
 
       - uses: pnpm/action-setup@v4
 
@@ -57,6 +75,9 @@ jobs:
           # Lifts the 60 requests/hour unauthenticated GitHub API limit (shared
           # per runner IP) for scripts/generate-contributors.ts.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Ask iii's endpoint (website/docs-ai on iii Cloud). Unset, the docs'
+          # Ask panel offers Open in Claude / ChatGPT instead.
+          NEXT_PUBLIC_DOCS_AI_URL: ${{ vars.NEXT_PUBLIC_DOCS_AI_URL }}
 
       - name: Configure AWS credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -102,6 +123,9 @@ jobs:
       # reads this store at the edge. Runs AFTER the HTML sync so a key is never
       # published before its object exists. `concurrency: deploy-website`
       # serializes deploys, so the describe-time ETag stays valid for update-keys.
+      # UpdateKeys takes at most 50 key-value pairs per request, so
+      # routes-kvs.ts splits the diff into batches; each update-keys call
+      # returns the store's new ETag, which the next batch passes as --if-match.
       - name: Sync pretty-URL route map to CloudFront KeyValueStore
         if: ${{ vars.CF_KVS_ARN != '' }}
         env:
@@ -112,18 +136,21 @@ jobs:
             --kvs-arn "$KVS_ARN" --query ETag --output text)
           aws cloudfront-keyvaluestore list-keys \
             --kvs-arn "$KVS_ARN" --query 'Items' --output json > /tmp/kvs-current.json
-          ops=$(pnpm --filter iii-website exec tsx scripts/routes-kvs.ts --current /tmp/kvs-current.json)
-          puts=$(jq -c '.Puts' <<<"$ops")
-          deletes=$(jq -c '.Deletes' <<<"$ops")
-          if [ "$puts" = '[]' ] && [ "$deletes" = '[]' ]; then
+          pnpm --filter iii-website exec tsx scripts/routes-kvs.ts --current /tmp/kvs-current.json > /tmp/kvs-batches.json
+          count=$(jq 'length' /tmp/kvs-batches.json)
+          if [ "$count" -eq 0 ]; then
             echo "KVS route map already in sync; nothing to update."
             exit 0
           fi
-          args=(--kvs-arn "$KVS_ARN" --if-match "$etag")
-          [ "$puts" != '[]' ] && args+=(--puts "$puts")
-          [ "$deletes" != '[]' ] && args+=(--deletes "$deletes")
-          aws cloudfront-keyvaluestore update-keys "${args[@]}"
-          echo "KVS route map updated. puts=$puts deletes=$deletes"
+          for i in $(seq 0 $((count - 1))); do
+            puts=$(jq -c ".[$i].Puts" /tmp/kvs-batches.json)
+            deletes=$(jq -c ".[$i].Deletes" /tmp/kvs-batches.json)
+            args=(--kvs-arn "$KVS_ARN" --if-match "$etag")
+            [ "$puts" != '[]' ] && args+=(--puts "$puts")
+            [ "$deletes" != '[]' ] && args+=(--deletes "$deletes")
+            etag=$(aws cloudfront-keyvaluestore update-keys "${args[@]}" --query ETag --output text)
+            echo "KVS batch $((i + 1))/$count updated. puts=$puts deletes=$deletes"
+          done
 
       - name: Create CloudFront invalidation
         id: invalidation
@@ -144,5 +171,5 @@ jobs:
           - Bucket: \`${{ vars.S3_BUCKET }}\`
           - Distribution: \`${{ vars.CF_DISTRIBUTION_ID }}\`
           - Invalidation: \`${{ steps.invalidation.outputs.id }}\`
-          - Commit: \`${{ github.sha }}\`
+          - Commit: \`${{ steps.commit.outputs.sha }}\`
           EOF

@@ -106,6 +106,13 @@ pub struct ComposeRequest {
     pub follow: Option<bool>,
     /// What `iii call` says of its terminal, so the progress is drawn for it.
     pub terminal: Option<CallerTerminal>,
+    /// `compose::engine-check` and `compose::engine-update`: an iii release, such as `0.28.1`.
+    pub version: Option<String>,
+    /// `compose::engine-check` without `version`: look the latest release up again, rather than
+    /// answer with the one the daemon looked up in the last 10 minutes.
+    pub fresh: Option<bool>,
+    /// `compose::operation`: also answer the operation's events so far, in `events`.
+    pub events: Option<bool>,
 }
 
 /// The stream a call draws its progress into, and the terminal it reaches.
@@ -175,6 +182,21 @@ struct OperationOptions {
     operation_id: Option<String>,
     /// Same as `operation_id`, and read first when both are set.
     progress_operation_id: Option<String>,
+}
+
+/// Request fields of `compose::operation`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct SnapshotOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// The operation to read, as returned when it was accepted.
+    operation_id: Option<String>,
+    /// Same as `operation_id`, and read first when both are set.
+    progress_operation_id: Option<String>,
+    /// Also answer the operation's events so far, oldest first, in `events`: at most 128, each
+    /// worker's downloads as their latest count. An engine update's reach across its restarts.
+    events: Option<bool>,
 }
 
 /// Request fields used by batch worker mutations.
@@ -401,6 +423,44 @@ struct SchemaEntry {
     idempotent: bool,
 }
 
+/// Request fields of `compose::engine-check`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct EngineCheckOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// Compose file on the daemon host. Defaults to the project whose engine this daemon
+    /// manages.
+    file: Option<String>,
+    /// The release to check, such as `0.28.1`; a pre-release only when named. Defaults to the
+    /// latest stable release.
+    version: Option<String>,
+    /// Look the latest stable release up again now. Without it, the daemon answers with the one
+    /// it looked up in the last 10 minutes, for every caller. A named `version` is always looked
+    /// up.
+    fresh: Option<bool>,
+}
+
+/// Request fields of `compose::engine-update`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct EngineUpdateOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// Compose file on the daemon host. Only the project whose engine this daemon manages.
+    file: Option<String>,
+    /// The release to install, as `compose::engine-check` named it in `target`.
+    version: String,
+    /// Caller-selected operation id used to bind progress before submission.
+    operation_id: Option<String>,
+    /// The workers to move with the engine, as `name` or `name@version` specs. Defaults to
+    /// every `update` row of a fresh `compose::engine-check`; an empty list moves none, the
+    /// engine alone. Each named one must be declared,
+    /// `compatible` or `update` on the target, and never at a version below its locked one:
+    /// otherwise `INVALID_WORKER_SPEC` names it. To move a worker back, use `compose::update`.
+    workers: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 struct SchemaResponse {
     schemas: Vec<SchemaEntry>,
@@ -464,10 +524,13 @@ enum Operation {
     Remove,
     Restart,
     Update,
+    UpdateCheck,
     Build,
     Schema,
     Snapshot,
     Cancel,
+    EngineCheck,
+    EngineUpdate,
 }
 
 /// The name one call reports under, or `None` for a call that reports
@@ -532,6 +595,7 @@ impl Operation {
                 | Self::Restart
                 | Self::Update
                 | Self::Build
+                | Self::EngineUpdate
         )
     }
 }
@@ -597,10 +661,13 @@ const REGISTERED_OPERATIONS: &[(&str, Operation)] = &[
     ("remove", Operation::Remove),
     ("restart", Operation::Restart),
     ("update", Operation::Update),
+    ("update-check", Operation::UpdateCheck),
     ("build", Operation::Build),
     ("schema", Operation::Schema),
     ("operation", Operation::Snapshot),
     ("cancel", Operation::Cancel),
+    ("engine-check", Operation::EngineCheck),
+    ("engine-update", Operation::EngineUpdate),
 ];
 
 async fn dispatch(
@@ -624,6 +691,14 @@ async fn dispatch(
             ),
             stacktrace: None,
         });
+    }
+
+    // An engine update holds every project until its restart, and verifies them after it:
+    // nothing else changes them meanwhile.
+    if operation.is_mutation() && !matches!(operation, Operation::EngineUpdate) {
+        daemon
+            .refuse_during_engine_update()
+            .map_err(|error| compose_error(&error))?;
     }
 
     let file = request.file.as_ref().map(std::path::PathBuf::from);
@@ -819,16 +894,15 @@ async fn dispatch(
                 Err(err) => Err(compose_error(&err)),
             }
         }
-        Operation::Update => {
-            if request.workers.as_ref().is_some_and(Vec::is_empty) {
-                return Err(compose_error(&ComposeError::InvalidWorkerSpec {
-                    spec: String::new(),
-                    reason:
-                        "workers cannot be empty. Omit worker and workers to update all packages"
-                            .to_string(),
-                }));
+        Operation::UpdateCheck => {
+            let workers = update_specs(request.workers, request.worker)?;
+            match daemon.update_check(file.as_deref(), &workers).await {
+                Ok(plan) => Ok(to_value(&plan)),
+                Err(err) => Err(compose_error(&err)),
             }
-            let workers = requested_specs(request.workers, request.worker)?;
+        }
+        Operation::Update => {
+            let workers = update_specs(request.workers, request.worker)?;
             let requested = workers.len();
             let selection = if workers.is_empty() {
                 "all declared package workers".to_string()
@@ -1122,7 +1196,11 @@ async fn dispatch(
                 .get(&id)
                 .await
                 .ok_or_else(|| Error::Handler(format!("unknown compose operation '{id}'")))?;
-            Ok(to_value(&operation.snapshot().await))
+            if request.events.unwrap_or(false) {
+                Ok(to_value(&operation.snapshot_with_events().await))
+            } else {
+                Ok(to_value(&operation.snapshot().await))
+            }
         }
         Operation::Cancel => {
             let id = request
@@ -1130,6 +1208,45 @@ async fn dispatch(
                 .or(request.operation_id)
                 .ok_or_else(|| Error::Handler("operation_id is required".into()))?;
             Ok(json!({ "operation_id": id, "cancelled": daemon.operations.cancel(&id).await }))
+        }
+        Operation::EngineCheck => crate::engine_update::engine_check(
+            &daemon,
+            file.as_deref(),
+            request.version.as_deref(),
+            request.fresh.unwrap_or(false),
+        )
+        .await
+        .map(|check| to_value(&check))
+        .map_err(|error| compose_error(&error)),
+        Operation::EngineUpdate => {
+            let version = request
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+                .ok_or_else(|| Error::Handler("version is required".into()))?
+                .to_string();
+            // Only the list: `compose::engine-update` has no singular `worker` alias.
+            if request.worker.is_some() {
+                return Err(Error::Handler(
+                    "compose::engine-update takes `workers`, a list of worker specs".into(),
+                ));
+            }
+            let workers = engine_update_workers(request.workers)?;
+            let accepted =
+                crate::engine_update::accept(&daemon, file.as_deref(), &version, workers)
+                    .await
+                    .map_err(|error| compose_error(&error))?;
+            // Refused here, `accepted` is dropped: the locks and the flag go with it.
+            let (operation, outcome) = admit_mutation(
+                &daemon,
+                request.operation_id,
+                accepted.requested(),
+                accepted.detail(),
+            )
+            .await?;
+            tokio::spawn(crate::engine_update::run(operation, accepted));
+            Ok(to_value(&outcome))
         }
     }
 }
@@ -1184,6 +1301,17 @@ fn succeeded_detail(details: MutationDetails, not_required_failures: &[String]) 
     )
 }
 
+/// The terminal detail of a mutation that succeeded: the workers that did not start, else, for
+/// one whose [`MutationDetails::unchanged_detail`] says so, [`MutationDetails::unchanged`] when it
+/// changed nothing, as the last line a drawn one shows ([`drawn_answer`]), else the success line.
+fn succeeded_outcome_detail(details: MutationDetails, outcome: &MutationOutcome) -> String {
+    if details.unchanged_detail && outcome.not_required_failures().is_empty() && !outcome.changed()
+    {
+        return details.unchanged.to_string();
+    }
+    succeeded_detail(details, outcome.not_required_failures())
+}
+
 /// The three terminal lines one mutation can finish with. Named fields rather
 /// than three positional `&str`s: they are the same type, so a swap at a call
 /// site would compile and only show up as a wrong sentence in a live run.
@@ -1199,6 +1327,11 @@ struct MutationDetails {
     failed: &'static str,
     /// It succeeded without changing anything: the file already said it.
     unchanged: &'static str,
+    /// Whether the operation's own terminal detail is [`Self::unchanged`] when it changed nothing,
+    /// as the drawn line is. An add, update or remove that changed nothing says so: its success
+    /// line would claim an edit it did not make. An up, down or restart ends with its success line
+    /// either way, the one callers of `compose::operation` have always read.
+    unchanged_detail: bool,
 }
 
 const ADD_DETAILS: MutationDetails = MutationDetails {
@@ -1207,6 +1340,7 @@ const ADD_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that did not start",
     failed: "one or more workers failed",
     unchanged: "every requested worker was already declared; nothing changed",
+    unchanged_detail: true,
 };
 
 const REMOVE_DETAILS: MutationDetails = MutationDetails {
@@ -1215,6 +1349,7 @@ const REMOVE_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that could not be removed",
     failed: "one or more workers could not be removed",
     unchanged: "no requested worker was declared; nothing changed",
+    unchanged_detail: true,
 };
 
 const UP_DETAILS: MutationDetails = MutationDetails {
@@ -1223,6 +1358,7 @@ const UP_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not start",
     failed: "one or more containers failed",
     unchanged: "everything was already running",
+    unchanged_detail: false,
 };
 
 const DOWN_DETAILS: MutationDetails = MutationDetails {
@@ -1231,6 +1367,7 @@ const DOWN_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not stop",
     failed: "one or more containers could not be stopped",
     unchanged: "nothing was running",
+    unchanged_detail: false,
 };
 
 const RESTART_DETAILS: MutationDetails = MutationDetails {
@@ -1239,6 +1376,7 @@ const RESTART_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not start again",
     failed: "one or more containers did not start again",
     unchanged: "nothing to restart",
+    unchanged_detail: false,
 };
 
 const UPDATE_DETAILS: MutationDetails = MutationDetails {
@@ -1247,6 +1385,7 @@ const UPDATE_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that could not be updated",
     failed: "one or more workers could not be updated",
     unchanged: "everything already up to date",
+    unchanged_detail: true,
 };
 
 fn spawn_mutation<F>(
@@ -1309,7 +1448,7 @@ where
                         if failed {
                             details.failed.to_string()
                         } else {
-                            succeeded_detail(details, outcome.not_required_failures())
+                            succeeded_outcome_detail(details, outcome)
                         },
                     )
                     .await;
@@ -1802,6 +1941,30 @@ fn requested_workers(
         .unwrap_or_default()
 }
 
+/// `compose::engine-update`'s `workers`: absent, the update's own choice; a list, those
+/// workers, and an empty one none (the engine alone).
+fn engine_update_workers(workers: Option<Vec<WorkerInput>>) -> Result<Option<Vec<String>>, Error> {
+    workers
+        .map(|workers| requested_specs(Some(workers), None))
+        .transpose()
+}
+
+/// The specs of `compose::update` and `compose::update-check`: none means every package, but an
+/// explicit empty list is a mistake.
+fn update_specs(
+    workers: Option<Vec<WorkerInput>>,
+    worker: Option<String>,
+) -> Result<Vec<String>, Error> {
+    if workers.as_ref().is_some_and(Vec::is_empty) {
+        return Err(compose_error(&ComposeError::InvalidWorkerSpec {
+            spec: String::new(),
+            reason: "workers cannot be empty. Omit worker and workers to update all packages"
+                .to_string(),
+        }));
+    }
+    requested_specs(workers, worker)
+}
+
 /// Resolve legacy worker inputs and reject container objects for update and remove.
 fn requested_specs(
     workers: Option<Vec<WorkerInput>>,
@@ -1874,6 +2037,26 @@ fn update_worker_options_schema() -> Option<Value> {
     schema.as_object_mut()?.remove("anyOf");
     schema["description"] = json!(
         "Omit worker and workers to update all declared package workers to latest. Path workers are skipped."
+    );
+    Some(schema)
+}
+
+/// `compose::update-check` takes what `compose::update` takes, except an operation id: it runs
+/// none.
+fn update_check_options_schema() -> Option<Value> {
+    let mut schema = update_worker_options_schema()?;
+    schema
+        .pointer_mut("/properties")?
+        .as_object_mut()?
+        .remove("operation_id");
+    schema["description"] = json!(
+        "Omit worker and workers to preview the same selection as compose::update without arguments."
+    );
+    schema["properties"]["worker"]["description"] =
+        json!("Preview one worker by `name` or `name@version`.");
+    schema["properties"]["workers"]["description"] = json!(
+        "The specs compose::update would be given: `name` or `name@version`. Takes precedence \
+         over worker."
     );
     Some(schema)
 }
@@ -2056,6 +2239,12 @@ fn op_description(function_id: &str) -> &'static str {
              project restarts only when runtime content or topology changes. With a `stderr` \
              stream, draws the progress into it and answers once the operation finished."
         }
+        "compose::update-check" => {
+            "Answer what compose::update with the same file, worker and workers would do, without \
+             doing it: for each worker the version it has, the version it would get, and why it \
+             stays. Resolves the way the update does, then writes, downloads and restarts \
+             nothing."
+        }
         "compose::schema" => {
             "Return request and response JSON Schemas for compose::* functions. \
              Optional function_id filters one entry. The worker-compose.yaml \
@@ -2066,9 +2255,26 @@ fn op_description(function_id: &str) -> &'static str {
              complete small example keyed by its file name."
         }
         "compose::operation" => {
-            "Return the latest snapshot for reconnecting to a pushed Compose operation."
+            "Return the latest snapshot for reconnecting to a pushed Compose operation; with \
+             `events: true`, its events so far too."
         }
         "compose::cancel" => "Request cancellation of a running Compose operation.",
+        "compose::engine-check" => {
+            "Look up the latest stable iii release (at most every 10 minutes for all callers, \
+             unless `fresh`), or the one `version` names, and report \
+             whether this daemon can update the engine it manages to it (`can_update`, and \
+             `reason` when not), how to update it by hand, and what each declared worker does on \
+             it: compatible, update (a newer version within its selector runs there), \
+             incompatible, or unknown."
+        }
+        "compose::engine-update" => {
+            "Accept an observable operation that updates the iii binary this daemon runs, and the \
+             engine it manages, to `version`. It saves the binary, the compose file and the lock, \
+             downloads and checks the release, prepares the workers that need a new version, \
+             restarts on the new binary, then waits for every worker that was ready before. Any \
+             failure puts the old binary, file and lock back and restarts on them. Other project \
+             changes are refused with ENGINE_UPDATE_RUNNING until it ends."
+        }
         _ => "",
     }
 }
@@ -2088,9 +2294,12 @@ fn op_metadata(function_id: &str) -> (u64, bool) {
         "compose::remove" => (600_000, true),
         "compose::restart" => (600_000, false),
         "compose::update" => (600_000, false),
+        "compose::update-check" => (600_000, true),
         "compose::build" => (10_000, false),
         "compose::schema" | "worker-compose.yaml" => (10_000, true),
         "compose::operation" | "compose::cancel" => (10_000, true),
+        "compose::engine-check" => (60_000, true),
+        "compose::engine-update" => (60_000, false),
         _ => (30_000, false),
     }
 }
@@ -2163,6 +2372,11 @@ fn schema_table() -> &'static [SchemaTriple] {
                 schema_for_value::<OperationAcceptedOutcome>(),
             ),
             (
+                "compose::update-check",
+                update_check_options_schema(),
+                schema_for_value::<crate::update_plan::UpdatePlan>(),
+            ),
+            (
                 "compose::build",
                 with_progress(schema_for_value::<BuildOptions>()),
                 schema_for_value::<BuildAnswer>(),
@@ -2174,13 +2388,23 @@ fn schema_table() -> &'static [SchemaTriple] {
             ),
             (
                 "compose::operation",
-                schema_for_value::<OperationOptions>(),
+                schema_for_value::<SnapshotOptions>(),
                 schema_for_value::<crate::operation::OperationSnapshot>(),
             ),
             (
                 "compose::cancel",
                 schema_for_value::<OperationOptions>(),
                 schema_for_value::<CancelOutcome>(),
+            ),
+            (
+                "compose::engine-check",
+                schema_for_value::<EngineCheckOptions>(),
+                schema_for_value::<crate::engine_update::EngineCheck>(),
+            ),
+            (
+                "compose::engine-update",
+                schema_for_value::<EngineUpdateOptions>(),
+                schema_for_value::<OperationAcceptedOutcome>(),
             ),
             (
                 "worker-compose.yaml",
@@ -2534,20 +2758,28 @@ mod tests {
             None,
             crate::daemon::EnginePolicy::External,
         );
-        for worker in [None, Some("state".to_string())] {
-            let error = dispatch(
-                Arc::clone(&daemon),
-                Operation::Update,
-                "update".to_string(),
-                ComposeRequest {
-                    workers: Some(Vec::new()),
-                    worker,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(error, Error::Remote { code, .. } if code == "INVALID_WORKER_SPEC"));
+        for (operation, function) in [
+            (Operation::Update, "update"),
+            (Operation::UpdateCheck, "update-check"),
+        ] {
+            for worker in [None, Some("state".to_string())] {
+                let error = dispatch(
+                    Arc::clone(&daemon),
+                    operation,
+                    function.to_string(),
+                    ComposeRequest {
+                        workers: Some(Vec::new()),
+                        worker,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(error, Error::Remote { code, .. } if code == "INVALID_WORKER_SPEC"),
+                    "{function}"
+                );
+            }
         }
     }
 
@@ -2922,6 +3154,24 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_update_told_no_workers_moves_none_and_one_told_nothing_chooses() {
+        let parse = |payload: Value| {
+            let request: ComposeRequest = serde_json::from_value(payload).unwrap();
+            engine_update_workers(request.workers).unwrap()
+        };
+        assert_eq!(
+            parse(json!({ "version": "0.28.1", "workers": [] })),
+            Some(Vec::new())
+        );
+        assert_eq!(parse(json!({ "version": "0.28.1" })), None);
+        assert_eq!(parse(json!({ "version": "0.28.1", "workers": null })), None);
+        assert_eq!(
+            parse(json!({ "version": "0.28.1", "workers": ["kanban"] })),
+            Some(vec!["kanban".to_string()])
+        );
+    }
+
+    #[test]
     fn only_add_accepts_full_container_objects_in_mixed_batches() {
         let payload = json!({"workers": ["database", {
             "worker": "./api",
@@ -2982,6 +3232,29 @@ mod tests {
                 .get("prune")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn update_check_takes_what_update_takes_and_answers_a_plan() {
+        let (_, request, response) = schema_entry("compose::update-check");
+        let request = jsonschema::validator_for(request.as_ref().unwrap()).unwrap();
+        for payload in [
+            json!({}),
+            json!({"file": "worker-compose.yaml"}),
+            json!({"worker": "state"}),
+            json!({"workers": ["state", "queue@latest"]}),
+        ] {
+            assert!(request.is_valid(&payload), "{payload}");
+        }
+        for invalid in [json!({"workers": []}), json!({"worker": " "})] {
+            assert!(!request.is_valid(&invalid), "accepted {invalid}");
+        }
+        let response = jsonschema::validator_for(response.as_ref().unwrap()).unwrap();
+        assert!(response.is_valid(&json!({
+            "changed": false, "file_changed": false, "lock_changed": false, "restart": false,
+            "workers": [{"worker": "app", "change": "none", "reason": "path"}],
+        })));
+        assert_eq!(op_metadata("compose::update-check"), (600_000, true));
     }
 
     #[test]
@@ -3448,6 +3721,51 @@ mod tests {
         assert!(answer.is_ok());
     }
 
+    /// A follower reads the same last line as a drawn caller: an add, update or remove that
+    /// changed nothing ends on its `unchanged` line, not on the line that says its workers are
+    /// ready, updated or removed. An up, down or restart keeps its success line either way.
+    #[tokio::test]
+    async fn an_operation_that_changed_nothing_finishes_saying_so() {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operations = crate::operation::OperationManager::new(&client);
+        for (details, changed, detail) in [
+            (ADD_DETAILS, false, ADD_DETAILS.unchanged),
+            (ADD_DETAILS, true, ADD_DETAILS.success),
+            (UPDATE_DETAILS, false, UPDATE_DETAILS.unchanged),
+            (UPDATE_DETAILS, true, UPDATE_DETAILS.success),
+            (REMOVE_DETAILS, false, REMOVE_DETAILS.unchanged),
+            (REMOVE_DETAILS, true, REMOVE_DETAILS.success),
+            (UP_DETAILS, false, UP_DETAILS.success),
+            (UP_DETAILS, true, UP_DETAILS.success),
+            (DOWN_DETAILS, false, DOWN_DETAILS.success),
+            (RESTART_DETAILS, false, RESTART_DETAILS.success),
+        ] {
+            let operation = operations.create(1).await;
+            let ended = outcome(crate::lifecycle::OpStatus::Ok, changed);
+            spawn_operation(
+                Arc::clone(&operation),
+                async move { Ok(ended) },
+                details,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let snapshot = operation.snapshot().await;
+            assert_eq!(
+                snapshot.status,
+                crate::operation::OperationStatus::Succeeded
+            );
+            assert_eq!(
+                snapshot.last_event.map(|event| event.detail).as_deref(),
+                Some(detail),
+                "{} with changed: {changed}",
+                details.op
+            );
+        }
+        client.shutdown_async().await;
+    }
+
     #[test]
     fn a_drawn_add_that_failed_fails_the_call() {
         let (ending, answer) = drawn_answer(
@@ -3481,6 +3799,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod add_tests;
 
 #[cfg(test)]
 mod timeout_tests;

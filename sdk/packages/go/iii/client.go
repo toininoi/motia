@@ -3,6 +3,7 @@ package iii
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,6 +131,10 @@ type Client struct {
 	// registrations on reconnect. Registration frames are NOT buffered here: they are
 	// replayed from the registries above. Mirrors the Node SDK's messagesToSend.
 	offline [][]byte
+
+	// Unpublished sockets stop immediately on shutdown; live sockets may still flush.
+	setupCtx  context.Context
+	stopSetup context.CancelFunc
 
 	// lifecycle
 	shutdown chan struct{}
@@ -271,6 +276,47 @@ type RegisterFunctionOptions struct {
 	// Observable false refuses every observer of the function (NOT_OBSERVABLE), for a
 	// function whose payloads carry credentials. nil means true.
 	Observable *bool
+	// TracePayloads false records no call's input or output on the function's own
+	// "execute" span (the iii.invocation.input and iii.invocation.output events), for a
+	// function whose payloads are a person's own data. nil means true, unless the
+	// process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function;
+	// true does not override it.
+	//
+	// Only this function's span: an observer that captures the call, and a caller that
+	// passes the result on, record what they receive under their own settings. The span
+	// itself, its status and a failed call's exception event are still recorded, and an
+	// error's message can quote the input ([RegisterFunctionTyped]'s decoding error
+	// does). A function registered with [Client.RegisterHTTPFunction] runs no handler
+	// here, so it has no effect on one. It stays on the worker: the engine never sees
+	// it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses
+	// both.
+	TracePayloads *bool
+	// TracePayloadsWhen records a call's input and output on the function's own
+	// "execute" span only when it returns true for the call's input: a function that
+	// serves many callers can keep some calls out of the traces, by what the input
+	// names. It gets the raw input the handler gets, which it must not modify, and runs
+	// before the handler, only while payloads are recorded at all (a sampled span,
+	// without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic
+	// in it records nothing, and the call proceeds. What is still recorded is as for
+	// TracePayloads. Admit what is known to be safe rather than exclude what is not, so
+	// an input that names nothing records nothing. It runs on the dispatch path of every
+	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. Set
+	// at most one of TracePayloads and TracePayloadsWhen.
+	TracePayloadsWhen func(input json.RawMessage) bool
+}
+
+// tracePayloadsRule is the rule of cfg's TracePayloads or TracePayloadsWhen: which
+// calls' payloads the function records on its span; nil records all of them.
+func tracePayloadsRule(name, id string, cfg RegisterFunctionOptions) (func(json.RawMessage) bool, error) {
+	switch {
+	case cfg.TracePayloads != nil && cfg.TracePayloadsWhen != nil:
+		return nil, fmt.Errorf("iii: %s(%q): set at most one of TracePayloads and TracePayloadsWhen", name, id)
+	case cfg.TracePayloadsWhen != nil:
+		return cfg.TracePayloadsWhen, nil
+	case cfg.TracePayloads != nil && !*cfg.TracePayloads:
+		return func(json.RawMessage) bool { return false }, nil
+	}
+	return nil, nil
 }
 
 func resolveRegisterFunctionOptions(name, id string, opts []RegisterFunctionOptions) (RegisterFunctionOptions, error) {
@@ -287,6 +333,9 @@ type registeredFunction struct {
 	message *RegisterFunctionMessage
 	handler Handler
 	observe *functionObservers
+	// tracePayloads decides from a call's input whether its payloads are recorded on
+	// the call's span (RegisterFunctionOptions.TracePayloads); nil: all of them.
+	tracePayloads func(json.RawMessage) bool
 }
 
 // invocationOutcome is delivered to a waiting Call when its InvocationResult arrives
@@ -411,6 +460,7 @@ func New(url string, opts ...Option) *Client {
 		shutDone:          make(chan struct{}),
 		registeredSignal:  make(chan struct{}),
 	}
+	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
 	c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
 	c.reporter = newReporter(c, defaultReporterLimits)
 	// A stream received outside any call binds to the only client alive (streams.go).
@@ -513,7 +563,8 @@ func (c *Client) setState(s ConnectionState) {
 // empty id is refused ("id is required") and so is an id this client already registered
 // ("function id already registered"): to replace a function, unregister it first. Pass a
 // single [RegisterFunctionOptions] value for a description, request and response
-// formats, metadata, args_format, private, observable or the local dispatch setting.
+// formats, metadata, args_format, private, observable, the local dispatch setting or
+// which calls' payloads the function's span records (TracePayloads).
 //
 // The handler's return value is what observers observe. Every call of the function,
 // local or routed, runs the handler and is then delivered to the observers that want it
@@ -588,6 +639,10 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("iii: %s: id is required", name)
 	}
+	tracePayloads, err := tracePayloadsRule(name, id, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
 	}
@@ -605,7 +660,7 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 		c.mu.Unlock()
 		return nil, fmt.Errorf("iii: %s(%q): function id already registered", name, id)
 	}
-	fn := registeredFunction{message: msg, handler: handler, observe: observe}
+	fn := registeredFunction{message: msg, handler: handler, observe: observe, tracePayloads: tracePayloads}
 	c.functions[id] = fn
 	c.observeByID.Store(id, observe)
 	if h := c.functionHooks[id]; h != nil {
@@ -1226,49 +1281,13 @@ func (c *Client) runConnection() (bool, error) {
 	connCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	conn, _, err := websocket.Dial(connCtx, c.url, &websocket.DialOptions{HTTPHeader: handshakeHeaders(c.headers)})
+	conn, err := c.openWorkerSocket()
 	if err != nil {
-		// Treat dial failure as a reconnectable error unless we're shutting down.
-		select {
-		case <-c.shutdown:
+		if c.setupCtx.Err() != nil {
 			return false, nil
-		default:
-			return false, err
 		}
+		return false, err
 	}
-	// Bound inbound main-protocol messages consistently with the engine message limit.
-	conn.SetReadLimit(maxJSONMessageBytes)
-
-	// Reconnect: present the previous engine-assigned identity as the very
-	// first frame (written directly here, before the writer goroutine,
-	// StateConnected, or onConnect expose this socket to any other traffic),
-	// so the engine retires the old connection before anything can hit its
-	// stale registrations. The token proves we ARE that worker (ids alone
-	// are publicly listable).
-	c.mu.Lock()
-	prevWorkerID, prevToken := c.workerID, c.reattachToken
-	c.mu.Unlock()
-	if prevWorkerID != "" {
-		frame, merr := prepareJSON(&ReattachMessage{
-			PreviousWorkerID: prevWorkerID,
-			ReattachToken:    prevToken,
-		})
-		if merr != nil {
-			log.Printf("iii: reattach JSON rejected: %v", merr)
-		}
-		if merr == nil {
-			if werr := c.writeJSON(connCtx, conn, frame); werr != nil {
-				_ = conn.CloseNow()
-				select {
-				case <-c.shutdown:
-					return false, nil
-				default:
-					return false, werr
-				}
-			}
-		}
-	}
-
 	// A reply channel owned by THIS connection. Connection-scoped replies go here so they
 	// can never be drained by a later connection's writer (iii-hq/iii#1749).
 	reply := make(chan []byte, 64)
@@ -1276,11 +1295,15 @@ func (c *Client) runConnection() (bool, error) {
 	replyQueued := new(atomic.Int64)
 	replySenders := new(sync.WaitGroup)
 	c.mu.Lock()
+	if c.terminating {
+		c.mu.Unlock()
+		_ = conn.CloseNow()
+		return false, nil
+	}
 	c.epoch++
 	epoch := c.epoch
 	c.registeredOnConnection = false
 	c.observeSent = nil
-	c.mu.Unlock()
 	c.replyMu.Lock()
 	c.reply = reply
 	c.replyEpoch = epoch
@@ -1288,8 +1311,6 @@ func (c *Client) runConnection() (bool, error) {
 	c.replyQueued = replyQueued
 	c.replySenders = replySenders
 	c.replyMu.Unlock()
-
-	c.mu.Lock()
 	c.conn = conn
 	c.connCancel = cancel
 	c.setStateLocked(StateConnected)
@@ -1306,9 +1327,8 @@ func (c *Client) runConnection() (bool, error) {
 	// Signal the first successful connection to Connect's caller.
 	c.connOnce.Do(func() { close(c.connected) })
 
-	// On (re)connect, replay registrations, flush the offline buffer, then register
-	// worker metadata, in that exact order (matching Node and Rust).
-	c.onConnect()
+	// Replay registrations and flush the offline buffer.
+	c.onConnect(writerDone)
 
 	// Read loop runs until the socket errors or closes.
 	readErr := c.readLoop(connCtx, conn)
@@ -1352,6 +1372,63 @@ func (c *Client) runConnection() (bool, error) {
 	}
 }
 
+// openWorkerSocket bounds the upgrade and both identity writes together. Its
+// deadline does not apply to the established socket or its graceful shutdown.
+func (c *Client) openWorkerSocket() (*websocket.Conn, error) {
+	const setupTimeout = 10 * time.Second
+	ctx, cancel := context.WithTimeout(c.setupCtx, setupTimeout)
+	defer cancel()
+	const namespaceHeader = "X-Iii-Worker-Namespace"
+	headers := handshakeHeaders(c.headers).Clone()
+	for name := range headers {
+		if strings.EqualFold(name, namespaceHeader) {
+			delete(headers, name)
+		}
+	}
+	if c.namespace != "" {
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set(namespaceHeader, base64.RawURLEncoding.EncodeToString([]byte(c.namespace)))
+	}
+	conn, _, err := websocket.Dial(ctx, c.url, &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		return nil, err
+	}
+	// Bound inbound main-protocol messages consistently with the engine message limit.
+	conn.SetReadLimit(maxJSONMessageBytes)
+
+	// Reconnect: present the previous engine-assigned identity as the very
+	// first frame (written directly here, before the writer goroutine,
+	// StateConnected, or onConnect expose this socket to any other traffic),
+	// so the engine retires the old connection before anything can hit its
+	// stale registrations. The token proves we ARE that worker (ids alone
+	// are publicly listable).
+	c.mu.Lock()
+	prevWorkerID, prevToken := c.workerID, c.reattachToken
+	c.mu.Unlock()
+	if prevWorkerID != "" {
+		frame, merr := prepareJSON(&ReattachMessage{
+			PreviousWorkerID: prevWorkerID,
+			ReattachToken:    prevToken,
+		})
+		if merr == nil {
+			merr = c.writeJSON(ctx, conn, frame)
+		}
+		if merr != nil {
+			_ = conn.CloseNow()
+			return nil, merr
+		}
+	}
+
+	// Write identity on this socket before publishing it or starting its writer.
+	if err := c.writeWorkerMetadata(ctx, conn); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // keepaliveLoop prevents an otherwise idle worker connection from being retired by
 // proxies and detects half-open sockets. Ping waits for the read loop to observe the
 // matching pong; a timeout closes the socket so the supervisor reconnects.
@@ -1378,10 +1455,10 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 }
 
 // onConnect replays the in-memory registry and flushes buffered frames in the order
-// the engine expects: functions, offline buffer, then worker metadata last. Functions
+// the engine expects: functions, then the offline buffer. Functions
 // that need observe.v2 wait for WorkerRegistered (onWorkerRegistered), which says
 // whether this engine has it.
-func (c *Client) onConnect() {
+func (c *Client) onConnect(writerDone <-chan struct{}) {
 	c.mu.Lock()
 	var frames [][]byte
 	for _, fn := range c.functions {
@@ -1395,6 +1472,7 @@ func (c *Client) onConnect() {
 	// Drain the offline buffer after registrations. Observe-family frames wait for
 	// WorkerRegistered, which says whether this engine supports observe: observes are
 	// replayed from the registry then, and unobserves sent only if it does.
+	registrationCount := len(frames)
 	for _, f := range c.offline {
 		if family, unobserveID := isObserveFrame(f); family {
 			if unobserveID != "" {
@@ -1407,7 +1485,7 @@ func (c *Client) onConnect() {
 	c.offline = nil
 	c.mu.Unlock()
 
-	for _, f := range frames {
+	for i, f := range frames {
 		checked, err := prepareFrame(f)
 		if err != nil {
 			c.rejectFrame(f, err)
@@ -1416,17 +1494,21 @@ func (c *Client) onConnect() {
 		f = checked
 		select {
 		case c.outbound <- f:
+		case <-writerDone:
+			// Registrations replay from the registry. Keep only the offline
+			// calls that were never handed to this or any other writer.
+			c.mu.Lock()
+			c.offline = append(frames[max(i, registrationCount):], c.offline...)
+			c.mu.Unlock()
+			return
 		case <-c.shutdown:
 			return
 		}
 	}
-
-	c.registerWorkerMetadata()
 }
 
-// registerWorkerMetadata announces this worker to the engine as a fire-and-forget
-// invocation of engine::workers::register, tagged runtime "go". Sent last on connect.
-func (c *Client) registerWorkerMetadata() {
+// writeWorkerMetadata announces this worker directly on the newly upgraded socket.
+func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) error {
 	pid := os.Getpid()
 	meta := workerMetadata{
 		Runtime:     runtimeTag,
@@ -1443,7 +1525,7 @@ func (c *Client) registerWorkerMetadata() {
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
-		return
+		return err
 	}
 	frame, err := prepareJSON(&InvokeFunctionMessage{
 		FunctionID: FnRegisterWorker,
@@ -1451,12 +1533,9 @@ func (c *Client) registerWorkerMetadata() {
 		Action:     VoidAction(),
 	})
 	if err != nil {
-		return
+		return err
 	}
-	select {
-	case c.outbound <- frame:
-	case <-c.shutdown:
-	}
+	return c.writeJSON(ctx, conn, frame)
 }
 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node
@@ -1478,7 +1557,7 @@ type workerMetadata struct {
 
 // sdkVersion is reported in the worker metadata. Kept as a const for v1; a release
 // process can wire this to the module version later.
-const sdkVersion = "0.28.0-rc.2"
+const sdkVersion = "0.28.2"
 
 // writeLoop is the single writer for one connection. It drains the shared outbound
 // channel (connection-agnostic frames) and this connection's own reply channel
@@ -1776,7 +1855,7 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 	data, observed := rewriteObserved(msg.Data, msg.Activation)
 	sc := streamCall{answered: msg.InvocationID != nil, activation: msg.Activation != nil, observed: observed}
 	var routed routedAnswer
-	out := c.runInvocation(hctx, fn.handler, data, false, sc, func(ctx context.Context, handler outcome) outcome {
+	out := c.runInvocation(hctx, fn, data, false, sc, func(ctx context.Context, handler outcome) outcome {
 		if !runsHooks || !st.hooked() {
 			return handler
 		}
@@ -1816,7 +1895,7 @@ func outcomeOf(value any, err error, copyRaw bool) outcome {
 	return outcome{result: encoded}
 }
 
-// runInvocation runs handler h and then deliver, with the handler's outcome, inside the
+// runInvocation runs fn's handler and then deliver, with the handler's outcome, inside the
 // invocation's span; deliver's outcome is the call's. A handler panic is recovered into
 // an error, which the caller gets as the InvocationResult's error. copyRaw copies a
 // json.RawMessage the handler returns (any other value is marshaled into a buffer of its
@@ -1826,15 +1905,15 @@ func outcomeOf(value any, err error, copyRaw bool) outcome {
 // input (unless it is an Observed envelope) and settles them once the handler returned
 // (R2, R3), and the streams of the result get their pipes before the answer goes, or
 // are released when nobody reads it.
-func (c *Client) runInvocation(ctx context.Context, h Handler, data json.RawMessage, copyRaw bool, sc streamCall, deliver func(ctx context.Context, handler outcome) outcome) outcome {
-	ctx, endSpan := c.startInvocationSpan(ctx, data) // otel_client.go: "execute <fn>" span
+func (c *Client) runInvocation(ctx context.Context, fn registeredFunction, data json.RawMessage, copyRaw bool, sc streamCall, deliver func(ctx context.Context, handler outcome) outcome) outcome {
+	ctx, endSpan := c.startInvocationSpan(ctx, fn.tracePayloads, data) // otel_client.go: "execute <fn>" span
 	// Every stream the handler receives is its own, unmarshalled or not: the guard
 	// applies to it. An Observed envelope copies another call's.
 	guard := newStreamGuard(sc.activation)
 	if !sc.observed {
 		guard.trackInput(c, data)
 	}
-	value, err := callHandler(ctx, h, data)
+	value, err := callHandler(ctx, fn.handler, data)
 	// The streams in the result are sent: they get their pipes (and pumps) first, so the
 	// guard leaves them alone. Nobody reads a void call's.
 	handler := c.sendOutcome(outcomeOf(value, err, copyRaw), sc.answered)
@@ -2037,6 +2116,7 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	defer close(c.shutDone)
 	c.mu.Lock()
 	c.terminating = true
+	c.stopSetup()
 	removeMarker := c.removeMarker
 	c.mu.Unlock()
 	if removeMarker != nil {

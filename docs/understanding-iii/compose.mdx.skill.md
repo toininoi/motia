@@ -190,6 +190,11 @@ project identity exception below.
 `.iii/project.ini`, or is absent when the project has no device ID. An explicit `env_file` or
 `environment` value can still override it, including an empty value.
 
+`III_REGISTRY_TOKEN` is not inherited either. Compose reads it to install private workers and never
+passes it to a worker, a hook, a build step, or the managed engine. A container that needs a
+registry token declares it in its own `env_file` or `environment`. See
+[Private workers](../using-iii/workers-registry#private-workers).
+
 ## Why state belongs to the project
 
 A project's process records, resolved configuration and worker output are stored in
@@ -353,6 +358,10 @@ container's transitive dependents down. `on-failure` retries a failed start or a
 exit. A clean run-time exit with `on-failure` is recorded as `stopped`. `always` retries a clean
 run-time exit, which is the answer for a worker that is only correct while it is running.
 
+Use `restart_default` to set the policy for every container in a file that declares none itself. A
+container-level `restart` always wins, and replaces the fallback as a whole. Workers added with
+`compose::add` inherit it too, so a project that sets it doesn't stay down after one crash.
+
 A supervised restart is the same act as `compose::restart`: one container stops and starts, and the
 graph around it is left alone. So its dependents stay up while it is gone. This is the same
 reasoning that non-required starts use: `start_after` is a start order rather than a claim that the
@@ -395,7 +404,12 @@ required package dependencies.
 Workers whose declarations did not change remain running. Existing workers whose source, version,
 dependencies, or settings changed restart in place. Newly declared workers start through the normal
 dependency plan. If the resolved declaration already matches the file, the call makes no file
-changes and causes no restart.
+changes and causes no restart. It still starts the named workers that are not running, because
+their start failed or they were stopped, and the dependencies they need, as
+`compose::up container=<key>` would. Other declared workers stay as they are, stopped ones
+included. The named workers start in one plan: a required worker that fails, or a cancel, rolls
+back what that start began. When every named worker already runs, the operation ends with
+`every requested worker was already declared; nothing changed`.
 
 For a VM worker, `compose::add` writes the explicit VM mode into the file: the adapter's container
 key in `start_after`, `scripts.build: iii call sandbox::build worker=<container>`, and
