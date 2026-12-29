@@ -115,6 +115,12 @@ register_function(id: impl Into<String>, registration: RegisterFunction) -> Func
     <ParamField body="response_format" type="fn(schema: Value) -> Self" required>
       Set the response format schema. Overrides any auto-extracted schema.
     </ParamField>
+    <ParamField body="trace_payloads" type="fn(enabled: bool) -> Self" required>
+      `false`: no call's input or output is recorded on the function's own `execute` span (the `iii.invocation.input` and `iii.invocation.output` events), for a function whose payloads are a person's own data. Default `true`, unless the process sets `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function; `true` does not override it.
+    </ParamField>
+    <ParamField body="trace_payloads_when" type="fn(record: F) -> Self" required>
+      Records a call's input and output on the function's own `execute` span only when `record` returns `true` for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. `record` runs before the handler, on the input the handler gets, and only while payloads are recorded at all (a recording span, without `III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision. A panic in it records nothing (where panics unwind), but its message still reaches the process's panic hook, which by default prints it to stderr: return `false` rather than panic, since a panic's message (an `unwrap`'s error too) can quote the input. What is still recorded is as for `trace_payloads`; admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path for every recorded call: keep it cheap, with no I/O. The last of `trace_payloads` and `trace_payloads_when` called wins.
+    </ParamField>
   </Expandable>
 </ParamField>
 
@@ -1239,6 +1245,9 @@ Builder methods (all consume `self`):
 - `private`: only this worker calls it.
 - `observable`: `false` refuses every observer.
 - `local_dispatch`: opt out of in-process calls.
+- `trace_payloads` and
+  `trace_payloads_when`: keep calls' payloads
+  off the function's own `execute` span.
 
 The handler's return value is what observers observe. An event source's
 handler returns the event it is called with. What the worker does when
@@ -1258,6 +1267,8 @@ the function is observed is set with hooks: see `hooks`.
 | `private` | `fn() -> Self` | Yes | Only this worker may call the function; any worker may observe it, and its observers receive every call this worker makes. The engine refuses a call from another connection (`FORBIDDEN`), and the function as an observer's target. For event sources, whose calls from anywhere else would be forged events. |
 | `request_format` | `fn(schema: Value) -> Self` | Yes | Set the request format schema. Overrides any auto-extracted schema. |
 | `response_format` | `fn(schema: Value) -> Self` | Yes | Set the response format schema. Overrides any auto-extracted schema. |
+| `trace_payloads` | `fn(enabled: bool) -> Self` | Yes | `false`: no call's input or output is recorded on the function's own `execute` span (the `iii.invocation.input` and `iii.invocation.output` events), for a function whose payloads are a person's own data. Default `true`, unless the process sets `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function; `true` does not override it. |
+| `trace_payloads_when` | `fn(record: F) -> Self` | Yes | Records a call's input and output on the function's own `execute` span only when `record` returns `true` for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. `record` runs before the handler, on the input the handler gets, and only while payloads are recorded at all (a recording span, without `III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision. A panic in it records nothing (where panics unwind), but its message still reaches the process's panic hook, which by default prints it to stderr: return `false` rather than panic, since a panic's message (an `unwrap`'s error too) can quote the input. What is still recorded is as for `trace_payloads`; admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path for every recorded call: keep it cheap, with no I/O. The last of `trace_payloads` and `trace_payloads_when` called wins. |
 
 ---
 

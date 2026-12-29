@@ -134,7 +134,7 @@ registerFunction(functionId: string, handler: HttpInvocationConfig | RemoteFunct
 </ParamField>
 
 <ParamField body="options" type="RegisterFunctionOptions">
-  Optional RegisterFunctionOptions: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`.
+  Optional RegisterFunctionOptions: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`, `tracePayloads`.
 
   <Expandable title="`RegisterFunctionOptions` fields">
     <ParamField body="args_format" type="RegisterFunctionFormat">
@@ -163,6 +163,9 @@ registerFunction(functionId: string, handler: HttpInvocationConfig | RemoteFunct
     </ParamField>
     <ParamField body="response_format" type="RegisterFunctionFormat">
       JSON Schema of the handler's return value: what the function's observers observe.
+    </ParamField>
+    <ParamField body="tracePayloads" type="boolean | (input: unknown) => boolean">
+      Whether a call's input and output are recorded on the function's own `execute` span (the `iii.invocation.input` and `iii.invocation.output` events). `false` records them for no call, for a function whose payloads are a person's own data; a predicate decides per call from the call's input. Default `true`, unless the process sets `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function; `true` does not override it. Stays on this worker: it is not sent to the engine. The predicate runs before the handler, on the input the handler gets, and only while payloads are recorded at all (a recording span, without `III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision. Only `true` admits a call: a predicate that throws, is async, or returns anything else records nothing, and the call goes on. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path for every recorded call: keep it cheap and synchronous, with no I/O, and leave its input unchanged (it is the object the handler gets). Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings (`observable: false` refuses observers). The span itself, its status and a failed call's `exception` event are still recorded, and an error's message can quote the input. A function registered with an HttpInvocationConfig runs no handler here, so this has no effect on it.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -1780,11 +1783,12 @@ type RegisterFunctionInput = Omit<RegisterFunctionMessage, "message_type">
 
 Options of IIIClient.registerFunction: what describes the function
 to the engine (description, formats, metadata, `args_format`, `private`,
-`observable`), and what the SDK does with it (`localDispatch`).
-What the worker does when the function is observed is set with hooks.
+`observable`), and what the SDK does with it (`localDispatch`,
+`tracePayloads`). What the worker does when the function is observed is set
+with hooks.
 
 ```typescript
-type RegisterFunctionOptions = Omit<RegisterFunctionMessage, "message_type" | "id"> & { localDispatch?: boolean }
+type RegisterFunctionOptions = Omit<RegisterFunctionMessage, "message_type" | "id"> & { localDispatch?: boolean; tracePayloads?: boolean | (input: unknown) => boolean }
 ```
 
 | Name | Type | Required | Description |
@@ -1798,6 +1802,7 @@ type RegisterFunctionOptions = Omit<RegisterFunctionMessage, "message_type" | "i
 | `private` | `boolean` | No | Only this worker may call the function: the engine answers a call from<br />any other connection with `FORBIDDEN`, and refuses the function as an<br />observer's target. Any worker may observe it, and its observers receive<br />every call this worker makes. For event sources, whose calls from<br />anywhere else would be forged events. This worker's own calls pass the<br />input and the result by reference: the handler and hooks treat both as<br />read-only (frozen when `NODE_ENV` is `development`). Default `false`;<br />sent only when `true`. |
 | `request_format` | [`RegisterFunctionFormat`](#registerfunctionformat) | No | JSON Schema of the call's input. |
 | `response_format` | [`RegisterFunctionFormat`](#registerfunctionformat) | No | JSON Schema of the handler's return value: what the function's observers<br />observe. |
+| `tracePayloads` | `boolean \| (input: unknown) => boolean` | No | Whether a call's input and output are recorded on the function's own<br />`execute` span (the `iii.invocation.input` and `iii.invocation.output`<br />events). `false` records them for no call, for a function whose payloads<br />are a person's own data; a predicate decides per call from the call's<br />input. Default `true`, unless the process sets<br />`III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function;<br />`true` does not override it. Stays on this worker: it is not sent to the<br />engine.<br /><br />The predicate runs before the handler, on the input the handler gets, and<br />only while payloads are recorded at all (a recording span, without<br />`III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision.<br />Only `true` admits a call: a predicate that throws, is async, or returns<br />anything else records nothing, and the call goes on. Admit what is known<br />to be safe rather than exclude what is not, so an input that names<br />nothing records nothing. It runs on the dispatch path for every recorded<br />call: keep it cheap and synchronous, with no I/O, and leave its input<br />unchanged (it is the object the handler gets).<br /><br />Only this function's span: an observer that captures the call, and a<br />caller that passes the result on, record what they receive under their<br />own settings (`observable: false` refuses observers). The span itself,<br />its status and a failed call's `exception` event are still recorded, and<br />an error's message can quote the input. A function registered with an<br />HttpInvocationConfig runs no handler here, so this has no effect<br />on it. |
 
 ---
 
